@@ -1607,7 +1607,7 @@ Status values: **open**, **parked** (acknowledged, not scheduled), **fixed** (co
   `CreateFile_...` + `AppendFile_...` - plus the 2 BOM cases in `ElevatedShellWrapperEncodingTests`) and 5 TUI tests
   (`TuiNewFileEncodingTests`), and the H-22 cases stay green — the new rule is pinned, not just the new tests. Re-measured
   2026-12-04 by mutation: 16 / 8 / 5, and the e2e em-dash run is a Core test, not a McpServer one.
-- **Status:** fixed, not yet deployed.
+- **Status:** fixed, deployed 1.0.639 (2026-12-04) - commit d27c0fe.
 
 ### H-80 - internal (non-agent) writers emit a UTF-8 BOM, against H-22
 - **First seen:** 2026-12-04 - found while reviewing the H-79 change. H-79 and H-22 govern the AGENT's write
