@@ -156,8 +156,11 @@ the job pattern in `AgentTaskTools` / `AgentJobManager`:
   directory; `DEVMIND_BUILD_COMMAND` overrides.
 - **git via read_file** — `read_file` special-cases `git log` / `git diff …`
   and delegates to `ShellRunner` (`ReadGitAsync`).
-- **BOM handling** — `IsScriptFileExtension` suppresses UTF-8 BOMs for script
-  types where a BOM breaks the interpreter.
+- **BOM handling** — `TextFileFormat.NewFileEncoding` decides NEW files only:
+  a new `.ps1` / `.psm1` / `.psd1` (case-insensitive) is UTF-8 **with** a BOM
+  (H-79 — Windows PowerShell 5.1 reads a BOM-less script as ANSI), every other
+  new file is UTF-8 **without** a BOM (H-22). An existing file keeps the BOM,
+  or the lack of one, that it already had.
 
 When adding a tool: put real behavior in `DevMind.Core` if any UI skin could
 ever want it; keep the MCP method a thin attribute-decorated wrapper; write the

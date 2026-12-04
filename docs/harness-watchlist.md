@@ -363,6 +363,7 @@ Status values: **open**, **parked** (acknowledged, not scheduled), **fixed** (co
   `TextFileFormat`; the Core/TUI hosts and PatchEngine already wrote new files BOM-less.
 - **Status:** fixed, deployed 1.0.568 (2026-10-04) - commit "fix(files): write UTF-8 without BOM unless the file already had one" (the fix and
   this line are the same commit, so it cannot name its own hash)
+- **Superseded in part by H-79:** new .ps1/.psm1/.psd1 files now get a BOM.
 
 ### H-23 - devmind_task_status `wait_seconds=60` always fails over the remote-devices bridge
 - **First seen:** 2026-09-26 - driving jobs 1697-1702 over the Claude remote-devices bridge.
@@ -485,6 +486,7 @@ Status values: **open**, **parked** (acknowledged, not scheduled), **fixed** (co
   TextFileFormat.WriteNew on every new-file path): .gitattributes eol= for the path (-text/binary = as given) > .sh is LF > dominant
   ending of up to 10 neighbouring files (same extension, then any, in the folder, then its parent) > CRLF on Windows; the content is
   normalised fully. core.autocrlf and $GIT_DIR/info/attributes are not read. No BOM on new files, as before.
+- **Superseded in part by H-79:** new .ps1/.psm1/.psd1 files now get a BOM (line endings unchanged).
 - **Test follow-up (2026-10-07):** TextFileFormatTests.WritePreserving_NewFile_IsWrittenAsGiven_WithoutBom (from b38cad0, which
   predates this rule) still expected new files written as given; b7326a4 changed WriteNew and left it. It failed or passed
   depending on the text files in %TEMP% (the neighbour rule samples the parent folder). H-30 is the intended behaviour, so the
@@ -1568,3 +1570,82 @@ Status values: **open**, **parked** (acknowledged, not scheduled), **fixed** (co
   staying CRLF, and the mapper carrying the pairs. Mutation check: passing null pairs (the old text path) fails the
   five behaviour tests.
 - **Status:** fixed, pending deploy.
+### H-79 - New .ps1 files written without a BOM break under Windows PowerShell 5.1
+- **First seen:** 2026-12-04 - a headless job wrote the helper script `%TEMP%\devmind\audit_verify3.ps1` with create_file and ran it with
+  `powershell -NoProfile -ExecutionPolicy Bypass -File ...`: "The string is missing the terminator", exit 1, several iterations lost.
+- **Symptom:** the script's own text was fine; the failure is in how PowerShell 5.1 reads the file. Reproduced standalone: a BOM-less
+  .ps1 containing `Write-Output "A — B"` (em dash = E2 80 94) fails with `TerminatorExpectedAtEndOfString` (5.1 decodes the file as
+  ANSI, so the em dash becomes "â€"" and its last byte is a curly quote, which closes the string). The same bytes WITH a UTF-8 BOM run
+  clean under 5.1 and under pwsh 7. Models write em dashes constantly, so any agent-written .ps1 with one in a string was broken.
+- **Related:** H-22 (new files are BOM-less — right for .txt/.md/.cs/.json/commit messages) and job-1676 / "Encoding drift on edit"
+  (an existing script keeps its BOM). H-22's blanket "no BOM on new files, whatever the extension" is the half that broke PowerShell.
+- **Proposed fix:** exempt PowerShell script extensions from the H-22 rule for NEW files only.
+- **Fix:** one place — `TextFileFormat.NewFileEncoding(path)`: a new `.ps1` / `.psm1` / `.psd1` (case-insensitive) is UTF-8 **with** a BOM,
+  every other extension stays UTF-8 **without** (H-22 unchanged). `WriteNew` uses it when no encoding is passed explicitly, so every
+  create/append-new path in the MCP tools, BufferedAgenticHost and TuiAgenticHost gets it. EXISTING files are untouched: `Detect` still
+  decides, so an existing BOM-less .ps1 stays BOM-less when overwritten, appended to or patched. Line endings (H-30) are unaffected.
+  The same defect in `elevated_shell` (DevMindTools wrote its `elev-*.ps1` wrapper with `UTF8Encoding(false)` and ran it with
+  `powershell.exe -File`, so a user command containing non-ASCII text broke the same way) is fixed at the same helper: the wrapper is
+  now built by `BuildElevatedWrapper` and written by `WriteElevatedWrapper` (UTF-8 WITH BOM).
+- **Not changed:** `run_shell` / `ShellRunner` — it sends its command through `-EncodedCommand` (UTF-16LE base64), so it has no BOM
+  exposure, and the existing-file encoding rule is untouched.
+- **Tests:** Core `TextFileFormatPowerShellBomTests` (helper matrix + WriteNew, create_file and append_file on the real
+  BufferedAgenticHost, `.psm1`/`.psd1`/upper-case `.PS1`, non-PowerShell stays BOM-less, an explicit encoding still wins, existing
+  BOM-less .ps1 stays BOM-less through overwrite/append/patch, plus the e2e proof: the created .ps1 with `Write-Output "A — B"` runs
+  under `powershell.exe` with exit 0 and the em dash in stdout, and the same script written BOM-less is pinned to fail with
+  "terminator"; both skip cleanly when System32\WindowsPowerShell\v1.0\powershell.exe is missing, and the BOM-less half skips too when
+  the Windows ANSI code page is UTF-8 (GetACP 65001 - the "Beta: Use Unicode UTF-8" locale setting), where a BOM-less .ps1 parses
+  fine). Flipped the old assertions that
+  encoded "new .ps1 has no BOM": `TextFileFormatTests.WritePreserving_NewFile_IsWrittenWithoutBom_ContentIntact` (now COMMIT_MSG.txt,
+  with `WritePreserving_NewPs1_IsWrittenWithBom_PerH79` beside it) and `CreateNewFile_NoBom_MixedEndingsNormalised` (split into a
+  .ps1-gets-a-BOM case and a .txt-gets-none case); McpServer `EditPreservesFormatTests.WriteFile_NewFile_HasNoBom` (the "new.ps1"
+  InlineData replaced by .sh/.cmd/.bat, with `WriteFile_NewPowerShellScript_HasBom_PerH79` + create/append equivalents and the three
+  rule-2 tests beside it). `ElevatedShellWrapperEncodingTests` covers the wrapper seam without triggering UAC. Mutation check:
+  `NewFileEncoding` forced BOM-less fails 16 Core tests (the 14 in `TextFileFormatPowerShellBomTests`, incl. the e2e em-dash run
+  `CreatedPs1_WithEmDash_RunsUnderWindowsPowerShell`, plus the 2 flipped `.ps1`-gets-a-BOM cases in `TextFileFormatTests`), 8 McpServer
+  tests (the 6 `..._HasBom_PerH79` assertions in `EditPreservesFormatTests` - 4 `WriteFile_NewPowerShellScript_HasBom_PerH79` cases +
+  `CreateFile_...` + `AppendFile_...` - plus the 2 BOM cases in `ElevatedShellWrapperEncodingTests`) and 5 TUI tests
+  (`TuiNewFileEncodingTests`), and the H-22 cases stay green — the new rule is pinned, not just the new tests. Re-measured
+  2026-12-04 by mutation: 16 / 8 / 5, and the e2e em-dash run is a Core test, not a McpServer one.
+- **Status:** fixed, not yet deployed.
+
+### H-80 - internal (non-agent) writers emit a UTF-8 BOM, against H-22
+- **First seen:** 2026-12-04 - found while reviewing the H-79 change. H-79 and H-22 govern the AGENT's write
+  tools; the internal writers that DevMind itself runs were never covered by the rule and still pass
+  `Encoding.UTF8`, whose preamble is a BOM.
+- **Symptom (verified on disk 2026-12-04):** every memory topic file starts with `EF BB BF` -
+  `.devmind\memory\*.md` (delegation-signalling, git-autocrlf-system-gitconfig, global-memory-layer,
+  headless-narration-retry-flag, job-id-request-header, tg-version-pairing, think-tag-write-path-stripping,
+  token-ledger-dashboard), the machine-level topics under `%APPDATA%\devmind\memory\`, the solution index
+  `MEMORY.md`, and `%APPDATA%\devmind\devmind.json`. A BOM at the start of a Markdown file is the first
+  character of the first line; a BOM inside a JSON config is tolerated by the reader today and is exactly the
+  class of artifact H-22 removed from the agent's files.
+- **Where:** `MemoryManager.cs` ~209 (topic `.md`, `File.WriteAllText(..., Encoding.UTF8)`) and ~657 (the
+  `MEMORY.md` index); `TuiConfig.cs` ~312 (`devmind.json` via `File.WriteAllText(tmpPath, json, Encoding.UTF8)`).
+- **Checked, NOT affected:** the checkpoint manifests - `FileCheckpoint.cs` ~565 (`files-manifest.json`) and
+  `MemoryCheckpoint.cs` ~467 (`manifest.json`) - pass no encoding at all, and .NET's
+  `File.WriteAllText(path, text)` default is UTF-8 WITHOUT a BOM (measured: a probe file written that way starts
+  `70 72 6F`, no `EF BB BF`), so they are not part of this. The brief listed them; the source and the bytes say
+  otherwise, so they are named here as checked-and-clear.
+- **Proposed fix:** `new UTF8Encoding(encoderShouldEmitUTF8Identifier: false)` at these three writers - the same
+  instance the agent path already uses (`TextFileFormat.Utf8NoBom`, H-22). Existing BOM'd files keep their BOM
+  under the H-22 rule (an existing file keeps what it had), so this only changes files DevMind (re)writes fresh.
+- **Status:** open.
+
+### H-81 - Flaky test: TranscriptDirOverrideTests.StubJobs_WroteArtifactsToPrivateDir_NotTheGlobalFolder
+- **First seen:** 2026-12-04 - review finding on the H-79 change (an environmental flake, not a product bug).
+- **Symptom:** the test asserts at ~line 223 that the GLOBAL transcript folder (`%TEMP%\devmind\tasks`,
+  here `H:\Temp\devmind\tasks`) contains NO `job-<id>-*.log` matching the job it just ran. It fails whenever
+  that folder already holds a real production transcript with the same id: the per-run counter
+  (`DEVMIND_TASKS_DIR`'s `_jobcounter.txt`) restarts at 1 for every test run, while the production folder
+  keeps every id it has already used. `H:\Temp\devmind\tasks` currently holds 15 real logs
+  (`job-1-20261204-140134.log` .. `job-14-20261204-164131.log`), so a test job with id 1..14 collides.
+- **Related:** the same test already lost a test-ordering dependency the same way (see the comment at ~149-159:
+  it now spawns its own job and asserts on ITS artifacts). This is the remaining piece of that flakiness: it
+  identifies "this job's transcript" by id alone, which is not unique across folders.
+- **Proposed fix:** assert on a unique marker instead of `job-<id>-*.log` - the stub job's own transcript file
+  (its full name with the timestamp written after `Start()`, or a per-test id prefix), so a pre-existing
+  production log with the same id in the global folder can never satisfy or break the assertion. Keep the
+  per-run half of the assertion (the log IS in `perRun`) as it is - only the global-side "must not be there"
+  check needs the unique marker.
+- **Status:** open.

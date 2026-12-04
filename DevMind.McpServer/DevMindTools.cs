@@ -945,9 +945,12 @@ internal sealed class DevMindTools
                     if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
                         Directory.CreateDirectory(dir);
 
-                    // New file: UTF-8 without BOM, whatever the extension — a BOM on a new
-                    // commit-message file put U+FEFF at the start of the git subject (H-22) —
-                    // and the repo's line ending (H-30, TextFileFormat.WriteNew).
+                    // New file: UTF-8 without BOM for every extension except a PowerShell script
+                    // (.ps1/.psm1/.psd1), which gets a BOM — Windows PowerShell 5.1 reads a
+                    // BOM-less script as ANSI, so an em dash in a string breaks the parse (H-79);
+                    // every other extension stays BOM-less (H-22: a BOM on a new commit-message
+                    // file put U+FEFF at the start of the git subject) — and takes the repo's line
+                    // ending (H-30, TextFileFormat.WriteNew / NewFileEncoding).
                     // Existing file (overwrite): keeps the BOM/encoding and dominant line ending
                     // it already had — job-1676 stripped the BOM a PowerShell 5.1 script needs.
                     content = TextFileFormat.WritePreserving(fullPath, content);
@@ -1030,8 +1033,8 @@ internal sealed class DevMindTools
                 }
                 else
                 {
-                    // New file: UTF-8 without BOM, whatever the extension (H-22), with the
-                    // repo's line ending (H-30).
+                    // New file: the H-79/H-22 encoding rule (BOM for a new .ps1/.psm1/.psd1,
+                    // none for every other extension), with the repo's line ending (H-30).
                     TextFileFormat.WriteNew(fullPath, content);
                 }
 
@@ -1390,11 +1393,7 @@ internal sealed class DevMindTools
             // The wrapper script self-captures ALL streams and its exit code — the
             // elevated process cannot share our redirected pipes across the integrity
             // boundary, so a transcript file is the only reliable output channel.
-            string wrapper =
-                "$ErrorActionPreference = 'Continue'\n" +
-                "& {\n" + command + "\n} *>&1 | Out-File -FilePath '" + outPath.Replace("'", "''") + "' -Encoding utf8\n" +
-                "exit $LASTEXITCODE\n";
-            File.WriteAllText(scriptPath, wrapper, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+            WriteElevatedWrapper(scriptPath, BuildElevatedWrapper(command, outPath));
 
             var psi = new ProcessStartInfo
             {
@@ -2489,4 +2488,24 @@ internal sealed class DevMindTools
                "show a UAC prompt in (e.g. running headless), or elevation is blocked by policy. Do not " +
                "assume the user rejected a prompt; none may have been shown.";
     }
+
+    /// <summary>
+    /// The elevated_shell wrapper script body: it self-captures ALL streams and the exit code,
+    /// because the elevated process cannot share our redirected pipes across the integrity
+    /// boundary, so a transcript file is the only reliable output channel.
+    /// </summary>
+    internal static string BuildElevatedWrapper(string command, string outPath) =>
+        "$ErrorActionPreference = 'Continue'\n" +
+        "& {\n" + command + "\n} *>&1 | Out-File -FilePath '" + outPath.Replace("'", "''") + "' -Encoding utf8\n" +
+        "exit $LASTEXITCODE\n";
+
+    /// <summary>
+    /// Writes an elevated_shell wrapper (.ps1, always) UTF-8 WITH a BOM (H-79). It is run with
+    /// <c>powershell.exe -File</c>, and Windows PowerShell 5.1 reads a BOM-less script as ANSI: a
+    /// user command containing non-ASCII text (an em dash in a string decodes as "â€"", whose
+    /// curly quote closes the string) then fails with "The string is missing the terminator".
+    /// Same defect as the agent's create_file path — same fix, via <see cref="TextFileFormat.NewFileEncoding"/>.
+    /// </summary>
+    internal static void WriteElevatedWrapper(string scriptPath, string wrapper) =>
+        File.WriteAllText(scriptPath, wrapper, TextFileFormat.NewFileEncoding(scriptPath));
 }

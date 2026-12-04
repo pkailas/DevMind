@@ -65,7 +65,7 @@ Pure static patch logic — no VS SDK, no WPF, no DTE. Handles:
 - **Fuzzy matching**: sliding window over file content scored by similarity ratio
 - **Find/Replace parsing**: extracts `FIND:`/`REPLACE:` pairs from PATCH blocks
 - **Whitespace normalization**: collapses all whitespace runs with mapping back to original indices
-- **Encoding preservation**: reads files detecting and preserving BOM/encoding; strips BOM for script files (JS/TS/Python)
+- **Encoding preservation**: reads files detecting and preserving BOM/encoding; an existing BOM is written back on patch (job-1676 — the old "strip the BOM for script files" behaviour is gone)
 - **Confidence scoring**: returns `PatchConfidence` (High, Medium, Low) based on match quality
 - **Backup system**: creates timestamped backups before applying patches, supporting undo
 

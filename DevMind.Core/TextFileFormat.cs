@@ -12,10 +12,14 @@
 // for everything else.
 //
 // The rule now: an existing file keeps its BOM (or lack of one) and its dominant line ending.
-// New files: WriteNew — UTF-8 without BOM, line ending chosen by NewFileLineEnding (H-30).
+// New files: WriteNew — UTF-8 without BOM (H-22), EXCEPT a new PowerShell script (.ps1/.psm1/
+// .psd1), which gets a BOM (H-79), because Windows PowerShell 5.1 reads a BOM-less script as
+// ANSI and a single em dash in a string then breaks the parse. Line ending is chosen by
+// NewFileLineEnding (H-30) and is unaffected by any of this.
 //
 // Encoding detection is PatchEngine.ReadFilePreservingEncoding — one BOM detector, shared.
 
+using System;
 using System.IO;
 using System.Text;
 
@@ -71,17 +75,44 @@ namespace DevMind
         /// <summary>Writes <paramref name="text"/> exactly as given, in the file's encoding.</summary>
         public void Write(string path, string text) => File.WriteAllText(path, text, Encoding);
 
+        /// <summary>UTF-8 with a BOM — what a new PowerShell script needs (H-79).</summary>
+        private static readonly UTF8Encoding Utf8WithBom = new(encoderShouldEmitUTF8Identifier: true);
+
+        /// <summary>UTF-8 without a BOM — every other new file (H-22).</summary>
+        private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
+
+        /// <summary>
+        /// The encoding a NEW file at <paramref name="path"/> is written with (H-79).
+        /// A PowerShell script — .ps1 / .psm1 / .psd1, case-insensitive — gets UTF-8 WITH a BOM:
+        /// Windows PowerShell 5.1 reads a BOM-less script as ANSI, so an em dash inside a "..."
+        /// string decodes as "â€"" and the curly quote closes the string — "The string is missing
+        /// the terminator", and the script never runs (2026-12-04, an agent-written helper script).
+        /// EVERY other extension stays UTF-8 without BOM (H-22: a BOM'd commit-message file put
+        /// U+FEFF at the start of the git subject). This decides NEW files only — an existing file
+        /// keeps whatever it had (<see cref="Detect"/>), so an existing BOM-less .ps1 stays BOM-less.
+        /// </summary>
+        public static Encoding NewFileEncoding(string path)
+        {
+            string ext = Path.GetExtension(path);
+            return ext.Equals(".ps1", StringComparison.OrdinalIgnoreCase)
+                || ext.Equals(".psm1", StringComparison.OrdinalIgnoreCase)
+                || ext.Equals(".psd1", StringComparison.OrdinalIgnoreCase)
+                ? Utf8WithBom
+                : Utf8NoBom;
+        }
+
         /// <summary>
         /// Creates a NEW text file: <paramref name="text"/> normalised to the line ending
         /// <see cref="NewFileLineEnding.Choose"/> picks for the path (H-30), written with
-        /// <paramref name="newFileEncoding"/> (default: UTF-8 without BOM — H-22). Every tool
-        /// path that creates a file goes through here. Returns the text actually written, for
-        /// callers that cache it.
+        /// <paramref name="newFileEncoding"/> (default: <see cref="NewFileEncoding"/> — UTF-8 with a
+        /// BOM for a new PowerShell script (H-79), UTF-8 without BOM for everything else (H-22)).
+        /// Every tool path that creates a file goes through here. Returns the text actually written,
+        /// for callers that cache it.
         /// </summary>
         public static string WriteNew(string path, string text, Encoding newFileEncoding = null)
         {
             string written = NewFileLineEnding.Apply(path, text ?? string.Empty);
-            File.WriteAllText(path, written, newFileEncoding ?? new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+            File.WriteAllText(path, written, newFileEncoding ?? NewFileEncoding(path));
             return written;
         }
 

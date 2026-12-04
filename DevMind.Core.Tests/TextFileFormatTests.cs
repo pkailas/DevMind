@@ -43,7 +43,7 @@ namespace DevMind.Core.Tests
             return b.Length >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF;
         }
 
-        private static string Text(string path) => new UTF8Encoding(false).GetString(File.ReadAllBytes(path)).TrimStart('﻿');
+        private static string Text(string path) => new UTF8Encoding(false).GetString(File.ReadAllBytes(path)).TrimStart('\uFEFF');
 
         private static int BareLf(string s) => s.Split('\n').Length - 1 - (s.Split("\r\n").Length - 1);
 
@@ -87,7 +87,9 @@ namespace DevMind.Core.Tests
             Assert.Equal("1\n2\n3", TextFileFormat.Detect(lf).NormalizeLineEndings("1\r\n2\n3"));
         }
 
-        // A new file goes through TextFileFormat.WriteNew: no BOM (H-22), line ending chosen by
+        // A new file goes through TextFileFormat.WriteNew: UTF-8 without BOM (H-22) for every
+        // extension except a PowerShell script, which gets a BOM so Windows PowerShell 5.1 can
+        // parse it (H-79 — see TextFileFormatPowerShellBomTests), line ending chosen by
         // NewFileLineEnding (H-30). This test predates H-30 and used to expect the text written
         // as given; H-30 made new files take the repo's ending, defaulting to the platform's.
         // The file sits in an empty folder of its own fake repo, so no .gitattributes and no
@@ -104,10 +106,22 @@ namespace DevMind.Core.Tests
         [Fact]
         public void WritePreserving_NewFile_IsWrittenWithoutBom_ContentIntact()
         {
-            string path = IsolatedNewFilePath("new.ps1");
+            // H-22: a plain new file stays BOM-less. (A new .ps1 gets a BOM — H-79 — pinned in
+            // TextFileFormatPowerShellBomTests and below at WritePreserving_NewPs1_IsWrittenWithBom.)
+            string path = IsolatedNewFilePath("COMMIT_MSG.txt");
             TextFileFormat.WritePreserving(path, "a\nb\n");
 
             Assert.False(HasBom(path));
+            Assert.Equal("a\nb\n", Text(path).Replace("\r\n", "\n"));
+        }
+
+        [Fact]
+        public void WritePreserving_NewPs1_IsWrittenWithBom_PerH79()
+        {
+            string path = IsolatedNewFilePath("new.ps1");
+            TextFileFormat.WritePreserving(path, "a\nb\n");
+
+            Assert.True(HasBom(path), "a new .ps1 was written without a BOM — PowerShell 5.1 reads it as ANSI");
             Assert.Equal("a\nb\n", Text(path).Replace("\r\n", "\n"));
         }
 
@@ -189,16 +203,29 @@ namespace DevMind.Core.Tests
         }
 
         [Fact]
-        public async Task CreateNewFile_NoBom_MixedEndingsNormalised()
+        public async Task CreateNewFile_Ps1_GetsBom_MixedEndingsNormalised()
         {
-            // No BOM on a new file (H-22); mixed endings from the model are normalised to ONE
-            // ending (H-30). Which one depends on the folder's surroundings — _dir is empty, so
-            // NewFileLineEnding samples its parent (%TEMP%) — and is pinned in NewFileLineEndingTests.
+            // A new PowerShell script gets a BOM (H-79); mixed endings from the model are
+            // normalised to ONE ending (H-30). Which one depends on the folder's surroundings —
+            // _dir is empty, so NewFileLineEnding samples its parent (%TEMP%) — and is pinned in
+            // NewFileLineEndingTests.
             var host = await HostWithRead();
             Assert.NotNull(await host.SaveFileAsync("brand-new.ps1", "a\r\nb\n", fromToolCall: true));
 
             string path = Path.Combine(_dir, "brand-new.ps1");
-            Assert.False(HasBom(path));
+            Assert.True(HasBom(path), "create_file wrote a new .ps1 without a BOM (H-79)");
+            Assert.Contains(Text(path), new[] { "a\r\nb\r\n", "a\nb\n" });
+        }
+
+        [Fact]
+        public async Task CreateNewFile_NoBom_MixedEndingsNormalised()
+        {
+            // No BOM on a new non-PowerShell file (H-22); the endings half is the same rule as above.
+            var host = await HostWithRead();
+            Assert.NotNull(await host.SaveFileAsync("brand-new.txt", "a\r\nb\n", fromToolCall: true));
+
+            string path = Path.Combine(_dir, "brand-new.txt");
+            Assert.False(HasBom(path), "create_file put a BOM on a new .txt (H-22)");
             Assert.Contains(Text(path), new[] { "a\r\nb\r\n", "a\nb\n" });
         }
 
