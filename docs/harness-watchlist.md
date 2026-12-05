@@ -1711,4 +1711,4 @@ Status values: **open**, **parked** (acknowledged, not scheduled), **fixed** (co
   targeted tests - the verbatim three-run case among them (it saw only 2 distinct signatures: runs 1 and 2 collided, exactly
   the field bug); restored, all 10 green. Full DevMind.Core.Tests: 2255 total, 2254 passed, 1 skipped (pre-existing
   live-MCP smoke gate).
-- **Status:** fixed, not yet deployed.
+- **Status:** fixed, deployed 1.0.641 (2026-12-05) - commit a532104.
