@@ -26,6 +26,7 @@
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
+using System.Text.Json;
 using System.Threading.Tasks;
 using Xunit;
 
@@ -47,13 +48,23 @@ namespace DevMind.McpServer.Tests
         private readonly TcpListener _listener;
         private readonly CancellationTokenSource _cts = new();
 
+        /// <summary>The model id this stub reports from /v1/models. H-84: devmind_task_start's
+        /// health probe reads that id to pick the reasoning profile, so a stub that names nothing
+        /// refuses every think:true job ("no reasoning profile for model ..."). The default is a
+        /// real row in ModelProfiles; pass another id - or null, for a server that names none -
+        /// to exercise the refusals and the devmind.json alias map.</summary>
+        public const string DefaultModelId = "qwen4-35b-a3b-ultra";
+
         public string BaseUrl { get; }
 
         /// <summary>Bodies of the chat POSTs received (lock the list to read it).</summary>
         public List<string> ChatBodies { get; } = new();
 
-        public ThinkTokenLlmServer()
+        private readonly string _modelId;
+
+        public ThinkTokenLlmServer(string? modelId = DefaultModelId)
         {
+            _modelId = modelId ?? "";
             var port = GetFreePort();
             BaseUrl = $"http://127.0.0.1:{port}/v1";
             _listener = new TcpListener(IPAddress.Loopback, port);
@@ -114,9 +125,24 @@ namespace DevMind.McpServer.Tests
                         payload = Encoding.UTF8.GetBytes(BuildThinkThenDoneSse());
                         contentType = "text/event-stream";
                     }
+                    else if (path.EndsWith("/models", StringComparison.OrdinalIgnoreCase) && _modelId.Length > 0)
+                    {
+                        // GET /v1/models: the id devmind_task_start's probe reads to pick the
+                        // reasoning profile (H-84). owned_by is deliberately NOT "vllm", so
+                        // LlmClient's server-type auto-detection stays where the tests put it.
+                        // Serialized, not concatenated: a GGUF-path id carries backslashes that
+                        // must be escaped or the body is not valid JSON (ReadModelId would then
+                        // read no id and the job would be refused for the wrong reason).
+                        payload = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new
+                        {
+                            @object = "list",
+                            data = new[] { new { id = _modelId, @object = "model", created = 0, owned_by = "llama.cpp" } },
+                        }));
+                        contentType = "application/json";
+                    }
                     else
                     {
-                        // GET health/models probes.
+                        // Other GET probes (/props, health).
                         payload = Encoding.UTF8.GetBytes("{}");
                         contentType = "application/json";
                     }

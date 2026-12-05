@@ -4,7 +4,9 @@
 // H-58 (job-2108, 2026-10-02): the agent re-ran the same failing layout tests ~10 times while
 // changing its theory, and only dumped the real HTML late. The same failing test(s) in three
 // consecutive runs now inject one harness note, and on a think=false job turn thinking on
-// (effort "medium") until the tests pass or 15 requests have run with it.
+// until the tests pass or 15 requests have run with it. H-84: the escalation sends NO explicit
+// effort - it used to force "medium", one model's template rule applied to every model - so the
+// request carries enable_thinking only and the model's own default applies.
 
 using System.Text.RegularExpressions;
 using Newtonsoft.Json.Linq;
@@ -417,7 +419,9 @@ namespace DevMind.Core.Tests
             var requests = Requests(server);
             Assert.Equal(5, requests.Count);
             Assert.Equal(new[] { false, false, false, true, false }, requests.Select(Thinks));
-            Assert.Equal("medium", Effort(requests[3]));
+            // H-84: the escalated request carries enable_thinking and NOTHING else - no effort word
+            // is imposed on whatever model the job runs on (this asserted "medium" before).
+            Assert.Null(Effort(requests[3]));
 
             // The note is injected once: absent before request 4, a single copy (history) after.
             for (int i = 0; i < 3; i++) Assert.DoesNotContain(NoteMarker, requests[i]);

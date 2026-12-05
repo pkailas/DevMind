@@ -31,17 +31,41 @@ client.
 | `allow_commit` | false | Whether the agent may run `git commit`. Leave off — the caller owns version control. |
 | `verify_build` | true | After the agent finishes, the job runner builds the working_dir itself and attaches `build_verification` to the result. |
 | `verify_tests` | false | After a successful build verification, also run `dotnet test` and attach `test_verification`. |
-| `think` | false | Enable model reasoning for this task. Capped by the backend server's reasoning budget (e.g. 3000 tokens on the current Strata config; a server without a budget is uncapped) and adds up to that many tokens per iteration. Leave off for mechanical jobs; turn on for jobs that rearrange existing behaviour or need consequence reasoning. |
+| `think` | false | Enable model reasoning for this task. Costs the backend server's reasoning budget (whatever that server enforces - check its config; a server without a budget is uncapped) and adds up to that many tokens per iteration. Leave off for mechanical jobs; turn on for jobs that rearrange existing behaviour or need consequence reasoning. |
+| `reasoning_effort` | *(none)* | The effort word while thinking is on: `low`, `medium`, `high` or `xhigh` (case-insensitive). Omit it and NO effort is sent - the request carries `enable_thinking` only, so the model runs at its OWN default - unless devmind.json names one for you (see below). Each model accepts a subset of the four words, and that is a property of its chat template that no endpoint reports: Qwen4-35B-A3B accepts `low`/`high`/`xhigh` and refuses `medium`; Swift (Qwen3.8 Flash-Next) accepts all four and sends `high` as `xhigh`. An effort the model does not accept REFUSES the start, naming the model id and the words it accepts - nothing is remapped silently, and a word that came from devmind.json is refused *naming the key it came from*. Supplying it implies `think: true`; continuations inherit it. The transcript opens with one `[MODEL] <id> -> profile <name>; effort ...` line saying which profile the job runs as and which word is going on the wire. |
 
 `devmind_task_start` health-probes the model server first and fails fast with a
-clear message if it's down. Jobs run **one at a time across the whole machine**
-(single GPU — a queue beats KV-cache thrash): every DevMind server process — one per
+clear message if it's down. The same probe reads the model id, and a model DevMind
+does not know (no reasoning profile) refuses a `think` job rather than guessing its
+effort rules - add the id to the profile table, or map it with devmind.json
+`modelProfileAliases`, or start with `think: false`. Jobs run **one at a time across
+the whole machine** (single GPU — a queue beats KV-cache thrash): every DevMind server process — one per
 Claude conversation — shares one job slot. Additional jobs queue with a reported
 position; a job waiting for another conversation's job stays `queued`, and
 `devmind_task_status` shows what it is waiting for (`waiting_for`: job id, pid, since).
 The stall timeout does not run while a job waits, and a waiting job can be cancelled.
 `devmind_task_list` also shows other conversations' jobs (`other_process: true`), and
 `devmind_task_status` / `devmind_task_result` work on their ids (read-only).
+
+**Effort defaults** live in `%APPDATA%\devmind\devmind.json`. A job that names no
+`reasoning_effort` takes them in this order: a `reasoningEffortByModel` entry for **that
+model**, then the global `reasoningEffort`, then nothing - so the model runs at its own
+default. One global word cannot fit two templates (`medium` is what
+`swift-1.5-iq3_xxs` wants and what `qwen4-35b-a3b-ultra` refuses), which is what the
+per-model map is for - give the one server that wants a lighter effort its word without
+changing every other model:
+
+`{ "reasoningEffortByModel": { "swift-1.5-iq3_xxs": "medium" } }`
+
+An explicit `reasoning_effort` on the call beats both. When an id was mapped through
+`modelProfileAliases`, the entry is looked up under the id the server reported first and
+then under the row it maps onto, so one entry keyed on a row covers every alias pointing
+at it. Keys and values are trimmed and matched case-insensitively; a word outside
+`low`/`medium`/`high`/`xhigh` is warned about on stderr and that entry ignored. A word the
+model's profile refuses is refused at job start **naming the key it came from** - "omit
+`reasoning_effort`" would not help while the file keeps supplying it - and the
+transcript's `[MODEL]` line says the same: `; effort medium (devmind.json
+reasoningEffortByModel)`.
 
 ### Following a task
 

@@ -124,12 +124,45 @@ namespace DevMind
         [JsonPropertyName("releaseImagesAfterTurn")]
         public bool ReleaseImagesAfterTurn { get; set; } = true;
 
-        /// <summary>Default chat_template_kwargs.reasoning_effort when thinking is on
-        /// (low|medium|high|xhigh). Null (absent) = "medium"; an unrecognised value also falls
-        /// back to "medium" (see <see cref="DevMind.ReasoningEffort"/>). A per-job reasoning_effort on
-        /// devmind_task_start wins over it. Null is omitted on write.</summary>
+        /// <summary>Explicit default chat_template_kwargs.reasoning_effort when thinking is on
+        /// (one of low|medium|high|xhigh; see <see cref="DevMind.ReasoningEffort"/>). Null
+        /// (absent) = NO explicit effort: the request carries enable_thinking only and the
+        /// model's or server's own default applies - H-84 removed the built-in "medium", which
+        /// was a Qwen3.8 Flash-Next template rule, not a universal one. An unrecognised value is
+        /// warned about and ignored, exactly as absent. A per-job reasoning_effort on
+        /// devmind_task_start wins over it, and that model's <see cref="DevMind.ModelProfiles"/>
+        /// row decides whether the word is accepted at all. Null is omitted on write.</summary>
         [JsonPropertyName("reasoningEffort")]
         public string ReasoningEffort { get; set; } = null;
+
+        /// <summary>H-84: a server-reported model id mapped onto a known
+        /// <see cref="DevMind.ModelProfiles"/> id, so a server whose /v1/models id is not a row
+        /// in the table (a GGUF path, a renamed alias) can reuse one instead of the table growing
+        /// a duplicate row. Exact and case-insensitive, one hop - never a substring match, which
+        /// would apply the wrong model's rules to every request. Absent (the default) = no
+        /// aliases; omitted on write.</summary>
+        [JsonPropertyName("modelProfileAliases")]
+        public Dictionary<string, string> ModelProfileAliases { get; set; } = null;
+
+        /// <summary>H-84 follow-up: a PER-MODEL default effort, so one model can be given the
+        /// word its own template wants without changing "reasoningEffort" for every other model.
+        /// The case it exists for: swift-1.5-iq3_xxs runs at its template default xhigh when no
+        /// effort is sent, and the operator wants "medium" there - but "medium" is REFUSED by
+        /// qwen4-35b-a3b-ultra, so a single global "medium" cannot serve both (and a global
+        /// "medium" used to produce a refusal whose advice, "omit reasoning_effort", could not
+        /// help: the config kept supplying the word).
+        ///
+        /// Keys and values are trimmed and matched case-insensitively; a value outside
+        /// <see cref="ReasoningEffort.Allowed"/> is warned about on stderr and that entry ignored,
+        /// exactly as an unrecognised "reasoningEffort" is. Precedence when a job names NO effort:
+        /// (a) an entry here for the model - the id the server reported, else the
+        /// "modelProfileAliases" target it maps onto - (b) the global "reasoningEffort", (c) nothing,
+        /// so the model's own default applies. An explicit per-job reasoning_effort beats all of
+        /// them, and the chosen word is validated against the model's
+        /// <see cref="ModelProfiles"/> row exactly like an explicit one. Absent (the default) = no
+        /// per-model defaults; omitted on write.</summary>
+        [JsonPropertyName("reasoningEffortByModel")]
+        public Dictionary<string, string> ReasoningEffortByModel { get; set; } = null;
 
         /// <summary>H-71: text that marks reasoning cut off by the backend's thinking budget,
         /// matched case-insensitively in a delegated job's captured reasoning. Null (absent) =
@@ -243,6 +276,50 @@ namespace DevMind
 
                 if (root.TryGetProperty("reasoningEffort", out var re) && re.ValueKind == JsonValueKind.String)
                     config.ReasoningEffort = re.GetString();
+
+                if (root.TryGetProperty("modelProfileAliases", out var mpa) && mpa.ValueKind == JsonValueKind.Object)
+                {
+                    config.ModelProfileAliases = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                    foreach (var prop in mpa.EnumerateObject())
+                    {
+                        // Trimmed HERE, not at lookup: the alias match is exact and case-insensitive,
+                        // so a hand-edited " id " : " row " would otherwise never match a row.
+                        if (prop.Value.ValueKind == JsonValueKind.String)
+                        {
+                            string alias = prop.Name.Trim();
+                            string target = (prop.Value.GetString() ?? "").Trim();
+                            if (alias.Length > 0 && target.Length > 0)
+                                config.ModelProfileAliases[alias] = target;
+                        }
+                    }
+                }
+
+                if (root.TryGetProperty("reasoningEffortByModel", out var rem) && rem.ValueKind == JsonValueKind.Object)
+                {
+                    config.ReasoningEffortByModel = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                    foreach (var prop in rem.EnumerateObject())
+                    {
+                        if (prop.Value.ValueKind != JsonValueKind.String) continue;
+                        string modelId = prop.Name.Trim();
+                        string word = (prop.Value.GetString() ?? "").Trim();
+                        if (modelId.Length == 0 || word.Length == 0) continue;
+
+                        // Stored normalized, exactly as an explicit reasoning_effort is: case and
+                        // padding are the operator's typo, not a refusal. A word outside the
+                        // vocabulary can never be sent to any model, so it is warned about and
+                        // ignored - one bad line must not block every job on that model. A word
+                        // that IS in the vocabulary but that this model's row refuses ("medium" on
+                        // qwen4-35b-a3b-ultra) is kept and refused at job start, naming this key.
+                        if (!DevMind.ReasoningEffort.TryNormalize(word, out string normalized))
+                        {
+                            Console.Error.WriteLine(
+                                $"[devmind.json] Warning: reasoningEffortByModel[\"{modelId}\"] \"{word}\" is not one of " +
+                                $"{DevMind.ReasoningEffort.AllowedList} - ignoring that entry.");
+                            continue;
+                        }
+                        config.ReasoningEffortByModel[modelId] = normalized;
+                    }
+                }
 
                 if (root.TryGetProperty("reasoningCutoffMarkers", out var rcm) && rcm.ValueKind == JsonValueKind.Array)
                 {

@@ -142,12 +142,12 @@ namespace DevMind.McpServer
             [Description("After the agent finishes, the job runner builds the working_dir itself and attaches build_verification to the result (default true).")] bool? verify_build = null,
             [Description("After a successful build verification, also run `dotnet test` in working_dir and attach test_verification (default false — tests can be slow). test_verification reports the after-run's success, exit code and harness-measured total. The before->after delta (baseline_total, delta) exists ONLY when test_baseline is \"before-run\" (the default) — with test_baseline \"off\" there is no before-count, so delta and baseline_total are null by definition; they are also null when the suite's output has no parseable test summary line. failed_tests lists the after-run's failed tests by fully-qualified name (first 25; empty when it passed); baseline_failed_tests lists the before-run's (null when there was no before-run, empty when it passed), so a test that was already red, or flaky, is named.")] bool? verify_tests = null,
             [Description("How the harness obtains the baseline test count for the structural delta (default \"before-run\": it runs the suite ONCE before the agent starts, so the result reports a real before->after delta the agent cannot misreport. \"off\": skip the before-run — for slow suites — and report only the after total. Only takes effect when verify_tests is on.")] string? test_baseline = null,
-            [Description("Enable model reasoning (think blocks) for this task (default false). Thinking is capped by the backend server's reasoning budget (e.g. 3000 tokens on the current Strata config; check the backend's config, since a server without a budget is uncapped) and adds up to that many tokens per iteration. Leave it off for mechanical jobs; turn it on for jobs that rearrange existing behaviour or need consequence reasoning. When on, reasoning runs at effort \"medium\" unless `reasoning_effort` says otherwise (or devmind.json \"reasoningEffort\" sets another default). Continuations inherit this setting.")] bool? think = null,
-            [Description("Reasoning effort while thinking is on: \"low\", \"medium\", \"high\" or \"xhigh\" (case-insensitive). Default \"medium\" (or devmind.json \"reasoningEffort\" when set). \"xhigh\" — the model's own default, which adds a think-carefully instruction and much longer reasoning — is used only when asked for here; \"high\" is treated as xhigh by the Qwen3.8 chat template; \"low\" asks for brief thinking. Supplying it implies `think: true`. An unknown value rejects the start. The effective value is echoed as reasoning_effort in this response and in devmind_task_result (null when thinking is off). Continuations inherit it.")] string? reasoning_effort = null,
+            [Description("Enable model reasoning (think blocks) for this task (default false). Thinking costs the backend server's reasoning budget (whatever that server enforces - check its config, since a server without a budget is uncapped) and adds up to that many tokens per iteration. Leave it off for mechanical jobs; turn it on for jobs that rearrange existing behaviour or need consequence reasoning. With no `reasoning_effort` (and no devmind.json \"reasoningEffortByModel\" entry for this model, nor a global \"reasoningEffort\" either) the request carries enable_thinking only, so the model runs at its OWN default. Each model accepts a subset of low|medium|high|xhigh - a start whose effort the model does not accept is refused, naming the model id and the words it does accept. The transcript opens with one \"[MODEL] <id> -> profile <name>; effort ...\" line saying which profile the job runs as and which word is going on the wire. Continuations inherit this setting.")] bool? think = null,
+            [Description("Reasoning effort while thinking is on: \"low\", \"medium\", \"high\" or \"xhigh\" (case-insensitive). Omit it to send NO effort at all: the request carries enable_thinking only and the model runs at its own default, which is what a new model should get. devmind.json can still name one for you, in this order: a \"reasoningEffortByModel\" entry for this model, then the global \"reasoningEffort\", then nothing - an explicit reasoning_effort beats both, and a word that came from the file is refused NAMING THAT KEY (\"omit reasoning_effort\" cannot help when the file keeps supplying it). Which words a model accepts, and which word each sends on the wire, is a property of its chat template that no endpoint reports, and it lives in DevMind.Core's ModelProfiles table - \"high\" is xhigh on Swift (Qwen3.8 Flash-Next) and high on Qwen4-35B-A3B. An effort the model's profile does not accept REFUSES the start, naming the model id and the words it accepts; nothing is remapped silently. Supplying it implies `think: true`. An unknown value rejects the start. The effective value is echoed as reasoning_effort in this response and in devmind_task_result (null when thinking is off, or when no effort is sent); the word actually sent is in the transcript's \"[MODEL]\" line. Continuations inherit it.")] string? reasoning_effort = null,
             [Description("Stream the model's think blocks into the job's transcript as it reasons. Omitted = the DEVMIND_TASK_SHOW_THINKING environment variable applies (legacy fallback: off unless it is set); explicit true or false takes precedence over the environment variable. DISPLAY only — think blocks are only streamed when `think` is also on, and showing them adds per-iteration overhead. When true it implies `think: true` — asking to see reasoning that is never generated would be a silent no-op, so this turns generation on instead. Continuations inherit this setting, including an inherited omission.")] bool? show_thinking = null,
             [Description("Restrict the agent to no execution (default false): it may still build (dotnet build / run_build) for compile verification, but running executables, `dotnet run`/`dotnet exec`, the test suite (run_tests / dotnet test), and debug launch/attach are blocked at the harness. This is NOT a sandbox — it blocks a named set of execution invocations, not every conceivable way to start a process; use it to stop an agent from launching (or re-launching) something that hangs or spawns runaway children, not as a security boundary. Continuations inherit this setting.")] bool? no_execute = null,
             [Description("External MCP servers to give this agent, by their names under \"mcpServers\" in %APPDATA%\\devmind\\devmind.json (e.g. [\"comfy\"]). Omit for none — the default, with no change in behaviour. An unknown name rejects the start with the list of configured names. Each server is started before the agent's first request (60 s limit per server); one that fails to start does not fail the job — the agent runs without it, and devmind_task_result's \"mcp\" section reports requested / started / failed (with reason) / calls. The server's tools appear as mcp__<server>__<tool>, subject to its \"tools\" allowlist; its \"autoStart\" setting is ignored here. Servers stop when the job ends. Continuations inherit this list and start the servers again.")] string[]? mcp_servers = null,
-            [Description("Let the harness turn thinking on by itself when the same test(s) fail three runs in a row (default true). It runs at effort \"medium\" and goes off again when the tests pass or after 15 iterations; each switch is journaled as kind \"harness_note\", and devmind_task_result reports auto_think_escalations and auto_think_iterations. Has no effect when `think` is on. false = never. Continuations inherit this setting.")] bool? auto_think = null,
+            [Description("Let the harness turn thinking on by itself when the same test(s) fail three runs in a row (default true). It sends no explicit effort, so the model runs at its own default, and goes off again when the tests pass or after 15 iterations; each switch is journaled as kind \"harness_note\", and devmind_task_result reports auto_think_escalations and auto_think_iterations. Has no effect when `think` is on. false = never. Continuations inherit this setting.")] bool? auto_think = null,
             [Description("When the job reaches max_depth while still converging (a failure resolved, or a green build/test after a change, at least 3 changes in the last 30 iterations, no repeating failure, context below the guard limit), raise its cap in place instead of stopping: same conversation, no context reset, no finish-up directive at the old cap (default true). Each extension adds max_depth/2 (at least 10) and may take the cap past 200. devmind_task_status shows effective_max_depth and depth_extensions_used; devmind_task_result lists depth_extensions. A caller override steer resets the convergence window (progress before the redirect no longer counts) but leaves extension on. false = a fixed cap. Continuations inherit this setting.")] bool? auto_extend = null,
             [Description("Most auto-extensions per job turn (default 2, range 0-10). Continuations inherit this setting.")] int? max_extensions = null,
             [Description(CarryCutoffReasoningDescription)] bool? carry_cutoff_reasoning = null,
@@ -170,7 +170,19 @@ namespace DevMind.McpServer
                 if (baseline != "before-run" && baseline != "off")
                     return Err($"test_baseline must be \"before-run\" or \"off\" (got \"{test_baseline}\").");
 
-                string? effortError = ResolveReasoningEffort(reasoning_effort, out string effort);
+                // H-84: thinking is decided first - it decides whether the model's reasoning
+                // profile has to exist at all. A think:false job sends enable_thinking only, so it
+                // runs on an unknown model with a warning in the transcript instead of a refusal.
+                bool thinking = (think ?? false) || show_thinking == true
+                    || !string.IsNullOrWhiteSpace(reasoning_effort);
+
+                // devmind.json is read ONCE per start and passed down: the effort default, the
+                // profile aliases and the wire-word mapping all read it, and a start used to load
+                // the file up to three times (review job-50).
+                DevMind.TuiConfig config = DevMind.TuiConfig.Load();
+
+                string? effortError = ResolveReasoningEffort(
+                    reasoning_effort, config, out string? effort, out string? effortSource);
                 if (effortError != null)
                     return Err(effortError);
 
@@ -188,10 +200,22 @@ namespace DevMind.McpServer
                 }
 
                 // Fail fast when the model server is down — better than a queued job that
-                // dies minutes later.
-                string? health = await ProbeModelServerAsync(cancellationToken).ConfigureAwait(false);
+                // dies minutes later. The same probe reads the model id (H-84) - the key the
+                // reasoning-profile table is looked up by - so no second probe is added.
+                (string? health, string? modelId) = await ProbeModelServerAsync(cancellationToken).ConfigureAwait(false);
                 if (health != null)
                     return Err(health);
+
+                // H-84: the model's row decides whether this start is allowed, and which word goes
+                // on the wire. An unaccepted effort, or thinking on a model with no row, is refused
+                // here - while the caller is still waiting - and never remapped silently. The
+                // per-model devmind.json default is finished here too: the model id is only known
+                // after the probe, and an explicit reasoning_effort beats every config default.
+                string? profileError = ResolveReasoningProfile(
+                    modelId, effort, effortSource, thinking, config,
+                    out string? modelLine, out string? jobEffort);
+                if (profileError != null)
+                    return Err(profileError);
 
                 int maxDepth = ClampMaxDepth(max_depth, out string? depthNotice);
 
@@ -201,15 +225,19 @@ namespace DevMind.McpServer
                     timeoutMinutes: Math.Clamp(timeout_minutes ?? DefaultStallMinutes, 1, 240),
                     allowCommit: allow_commit ?? false,
                     verifyBuild: verify_build ?? true,
-                    // show_thinking and reasoning_effort each imply think: asking to see, or to
-                    // tune, reasoning that is never generated would be a silent no-op.
-                    think: (think ?? false) || show_thinking == true || !string.IsNullOrWhiteSpace(reasoning_effort),
+                    // show_thinking and reasoning_effort each imply think (folded into `thinking`
+                    // above): asking to see, or to tune, reasoning that is never generated would be
+                    // a silent no-op.
+                    think: thinking,
                     verifyTests: verify_tests ?? false,
                     noExecute: no_execute ?? false,
                     runTestBaseline: baseline != "off",
                     showThinking: show_thinking,
                     mcpServers: mcpServers,
-                    reasoningEffort: effort,
+                    reasoningEffort: jobEffort,
+                    serverModelId: modelId,
+                    modelLine: modelLine,
+                    config: config,
                     autoThink: auto_think ?? true,
                     autoExtend: auto_extend ?? true,
                     maxExtensions: Math.Clamp(max_extensions ?? 2, 0, 10),
@@ -273,7 +301,10 @@ namespace DevMind.McpServer
                 if (baseline != "before-run" && baseline != "off")
                     return Err($"test_baseline must be \"before-run\" or \"off\" (got \"{test_baseline}\").");
 
-                string? health = await ProbeModelServerAsync(cancellationToken).ConfigureAwait(false);
+                // H-84: reachability only. The continuation inherits the parent's model id, its
+                // resolved effort and its [MODEL] line - the profile was validated when the task
+                // started, and the conversation runs on the same server and the same model.
+                (string? health, _) = await ProbeModelServerAsync(cancellationToken, resolveModelId: false).ConfigureAwait(false);
                 if (health != null)
                     return Err(health);
 
@@ -728,50 +759,239 @@ namespace DevMind.McpServer
             };
         }
 
-        /// <summary>Null when the model server answers; otherwise a user-presentable error.</summary>
-        private async Task<string?> ProbeModelServerAsync(CancellationToken ct)
+        /// <summary>
+        /// Null when the model server answers; otherwise a user-presentable error - reachability
+        /// behaves exactly as it always did. The same probe also reads the MODEL ID (H-84): the
+        /// /v1/models id when the body names one, else /props model_alias / model_path. That is
+        /// the key the reasoning-profile table is looked up by, and it costs nothing on the call
+        /// that already runs per job; the /props read happens only when /v1/models named nothing.
+        /// </summary>
+        /// <param name="ct">The tool call's cancellation token.</param>
+        /// <param name="resolveModelId">False for a continuation, which inherits the parent's
+        /// model id and must not pay for a second read.</param>
+        private async Task<(string? Error, string? ModelId)> ProbeModelServerAsync(
+            CancellationToken ct, bool resolveModelId = true)
         {
             string root = _jobs.EndpointUrl.TrimEnd('/');
             string url = root.EndsWith("/v1", StringComparison.OrdinalIgnoreCase)
                 ? root + "/models"
                 : root + "/v1/models";
+            string? modelId = null;
             try
             {
                 using var response = await _http.GetAsync(url, ct).ConfigureAwait(false);
-                if (response.IsSuccessStatusCode) return null;
-                return $"Model server at {_jobs.EndpointUrl} answered {(int)response.StatusCode} — is the right model loaded?";
+                if (!response.IsSuccessStatusCode)
+                    return ($"Model server at {_jobs.EndpointUrl} answered {(int)response.StatusCode} — is the right model loaded?", null);
+                string body = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+                if (resolveModelId) modelId = ReadModelId(body);
             }
             catch (Exception ex)
             {
-                return $"Model server unreachable at {_jobs.EndpointUrl} ({ex.Message}). " +
-                       "Start it (e.g. llm-launchers\\start-qwen36-mtp-fast.bat) or set DEVMIND_ENDPOINT.";
+                return ($"Model server unreachable at {_jobs.EndpointUrl} ({ex.Message}). " +
+                        "Start it (e.g. llm-launchers\\start-qwen36-mtp-fast.bat) or set DEVMIND_ENDPOINT.", null);
+            }
+
+            if (resolveModelId && string.IsNullOrWhiteSpace(modelId))
+                modelId = await ProbeModelAliasAsync(root, ct).ConfigureAwait(false);
+            return (null, modelId);
+        }
+
+        /// <summary>
+        /// The first model id a /v1/models body reports, or null when it names none. Best effort:
+        /// an unparseable or empty body reads as "no id", which the caller turns into a refusal
+        /// only when thinking was asked for (an unknown model is not a reason to refuse a job
+        /// that does not reason).
+        /// </summary>
+        internal static string? ReadModelId(string jsonBody)
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(string.IsNullOrWhiteSpace(jsonBody) ? "{}" : jsonBody);
+                if (doc.RootElement.ValueKind != JsonValueKind.Object) return null;
+                if (!doc.RootElement.TryGetProperty("data", out JsonElement data)
+                    || data.ValueKind != JsonValueKind.Array) return null;
+                foreach (JsonElement model in data.EnumerateArray())
+                {
+                    if (model.ValueKind == JsonValueKind.Object
+                        && model.TryGetProperty("id", out JsonElement id)
+                        && id.ValueKind == JsonValueKind.String
+                        && !string.IsNullOrWhiteSpace(id.GetString()))
+                        return id.GetString();
+                }
+                return null;
+            }
+            catch (JsonException)
+            {
+                return null;
             }
         }
 
         /// <summary>
-        /// Resolves devmind_task_start's reasoning_effort: an explicit value must be one of
-        /// low|medium|high|xhigh (case-insensitive) and wins; omitted/blank falls back to
-        /// devmind.json "reasoningEffort", then "medium" (an unrecognised config value is
-        /// warned about on stderr and ignored — the operator's typo must not block every
-        /// job). Returns an error message for an invalid explicit value, else null.
+        /// /props model_alias (else model_path) - the id a llama-server-style backend reports when
+        /// /v1/models does not name the model. Null on any failure: an unreadable /props is "no
+        /// id", never an error of its own (the reachability probe already answered).
         /// </summary>
-        internal static string? ResolveReasoningEffort(string? requested, out string effective)
+        private static async Task<string?> ProbeModelAliasAsync(string serverRoot, CancellationToken ct)
+        {
+            try
+            {
+                using var response = await _http.GetAsync(serverRoot + "/props", ct).ConfigureAwait(false);
+                if (!response.IsSuccessStatusCode) return null;
+                string body = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+                using var doc = JsonDocument.Parse(string.IsNullOrWhiteSpace(body) ? "{}" : body);
+                if (doc.RootElement.ValueKind != JsonValueKind.Object) return null;
+                foreach (string key in new[] { "model_alias", "model_path" })
+                {
+                    if (doc.RootElement.TryGetProperty(key, out JsonElement value)
+                        && value.ValueKind == JsonValueKind.String
+                        && !string.IsNullOrWhiteSpace(value.GetString()))
+                        return value.GetString();
+                }
+                return null;
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        /// <summary>
+        /// Resolves devmind_task_start's reasoning_effort into the DevMind word the job runs at,
+        /// or null for "no explicit effort" (H-84): an explicit value must be one of
+        /// low|medium|high|xhigh (case-insensitive) and wins; omitted/blank falls back to
+        /// devmind.json "reasoningEffort" when it names one of those words; otherwise NOTHING is
+        /// sent and the model's or server's own default applies. There is no built-in default any
+        /// more - "medium" was a Qwen3.8 Flash-Next template rule, and qwen4-35b-a3b-ultra raises
+        /// on it. An unrecognised explicit value rejects the start; an unrecognised devmind.json
+        /// value is warned about on stderr and reads as none (the operator's typo must not block
+        /// every job). Whether the MODEL accepts the resolved word is
+        /// <see cref="ResolveReasoningProfile"/>'s decision, not this one's.
+        /// </summary>
+        /// This is only the FIRST half of the resolution: devmind.json "reasoningEffortByModel" is
+        /// keyed by the model, and the model id is not known until the health probe has run, so
+        /// <see cref="ResolveReasoningProfile"/> applies that entry (and validates the word against
+        /// the model's row) once the id is in hand. <paramref name="source"/> reports which key -
+        /// if either - supplied the word, or <see cref="DevMind.ModelProfiles.RequestSource"/> when
+        /// the request did, so the refusal and the [MODEL] line can name it. <paramref name="config"/>
+        /// is the caller's single load of devmind.json for this start (null reads none).
+        /// </summary>
+        /// <returns>An error message for an invalid explicit value, else null.</returns>
+        internal static string? ResolveReasoningEffort(
+            string? requested, DevMind.TuiConfig config, out string? effective, out string? source)
         {
             if (!string.IsNullOrWhiteSpace(requested))
             {
+                source = DevMind.ModelProfiles.RequestSource;
                 if (DevMind.ReasoningEffort.TryNormalize(requested, out effective))
                     return null;
-                effective = DevMind.ReasoningEffort.Default;
+                effective = null;
                 return $"reasoning_effort must be one of: {DevMind.ReasoningEffort.AllowedList} (got \"{requested}\").";
             }
 
-            string? configured = TuiConfig.Load().ReasoningEffort;
+            string? configured = config?.ReasoningEffort;
             if (DevMind.ReasoningEffort.TryNormalize(configured, out effective))
+            {
+                source = DevMind.ModelProfiles.GlobalEffortKey;
                 return null;
+            }
             if (!string.IsNullOrWhiteSpace(configured))
                 Console.Error.WriteLine($"[McpServer] Warning: devmind.json reasoningEffort \"{configured}\" is not one of " +
-                    $"{DevMind.ReasoningEffort.AllowedList} — using \"{DevMind.ReasoningEffort.Default}\".");
-            effective = DevMind.ReasoningEffort.Default;
+                    $"{DevMind.ReasoningEffort.AllowedList} — ignoring it, so jobs send no explicit effort " +
+                    "and each model runs at its own default.");
+            effective = null;
+            source = null;
+            return null;
+        }
+
+        /// <summary>
+        /// H-84: decides whether this start may run thinking on the model the server just
+        /// reported, and composes the job's one "[MODEL]" transcript line. Returns an error
+        /// message to refuse the start, else null:
+        /// <list type="bullet">
+        /// <item><description>thinking on, no row for the id → refuse. The model's rules are
+        /// unknown and guessing them is exactly how Qwen3.8's effort rules ended up applied to
+        /// every model; devmind.json "modelProfileAliases" maps an id onto a known row.</description></item>
+        /// <item><description>thinking on, row does not accept the word → refuse, naming the id
+        /// and the words it does accept. Never remapped. A word the REQUEST named keeps the original
+        /// wording; a word that came from devmind.json is refused NAMING THE KEY it came from,
+        /// because "omit reasoning_effort" is not advice when the file keeps supplying the word
+        /// (review job-50: a global "medium" on qwen4-35b-a3b-ultra looped on that advice).</description></item>
+        /// <item><description>thinking off → always allowed: the request carries
+        /// enable_thinking:false only and no effort is read. An unknown id is warned about in the
+        /// transcript instead of refused.</description></item>
+        /// </list>
+        /// It also FINISHES the effort resolution, which
+        /// <see cref="ResolveReasoningEffort"/> could not: when the request named no effort,
+        /// devmind.json "reasoningEffortByModel" is tried for this model (the id the server
+        /// reported, else the "modelProfileAliases" target it maps onto), then the global
+        /// "reasoningEffort" that method already read, then nothing. The word is validated against
+        /// the row exactly like an explicit one and <paramref name="effectiveEffort"/> carries the
+        /// winner out; <paramref name="source"/> says where it came from, so the [MODEL] line can
+        /// name the key. <paramref name="config"/> is the caller's single load of devmind.json for
+        /// this start (null reads none).
+        ///
+        /// The wire word itself is recomputed by <c>AgentJobManager.Start</c> from the model id
+        /// (the same table, the same aliases, the same config load passed down), so a job started
+        /// inside the process maps the same way;
+        /// <see cref="DevMind.ModelProfiles.WireWord(DevMind.ModelProfile, string)"/> is the
+        /// unit-tested form of that step.
+        /// </summary>
+        internal static string? ResolveReasoningProfile(
+            string? modelId, string? requestedOrConfigured, string? source, bool thinking,
+            DevMind.TuiConfig config, out string? modelLine, out string? effectiveEffort)
+        {
+            DevMind.ModelProfile profile = DevMind.ModelProfiles.Find(modelId, config?.ModelProfileAliases);
+            modelLine = null;
+            effectiveEffort = null;
+
+            if (!thinking)
+            {
+                // No effort is sent while thinking is off, so an unknown model costs nothing here -
+                // but say so once, in the transcript, rather than letting the job start thinking
+                // later and discover it has no profile. A devmind.json default is not read either:
+                // the word would never be sent, and refusing a think:false job over a word that is
+                // not going anywhere would be noise.
+                modelLine = profile == null
+                    ? DevMind.ModelProfiles.UnknownProfileWarning(modelId)
+                    : DevMind.ModelProfiles.TranscriptLine(modelId, profile, null, thinking: false);
+                return null;
+            }
+
+            if (profile == null)
+                return DevMind.ModelProfiles.UnknownProfileError(modelId);
+
+            string? effort = requestedOrConfigured;
+            string? effortSource = source;
+
+            // The per-model default applies only when the REQUEST named no effort - an explicit
+            // reasoning_effort beats every config default - and only when there is a row to
+            // validate the word against and to map it through.
+            if (source != DevMind.ModelProfiles.RequestSource
+                && DevMind.ModelProfiles.TryConfiguredEffort(
+                    modelId, profile, config?.ReasoningEffortByModel, out string entry))
+            {
+                if (!profile.Accepts(entry))
+                    return DevMind.ModelProfiles.ConfiguredEffortError(
+                        modelId, profile, entry, DevMind.ModelProfiles.PerModelEffortKey);
+                effort = entry;
+                effortSource = DevMind.ModelProfiles.PerModelEffortKey;
+            }
+
+            if (effort != null && !profile.Accepts(effort))
+            {
+                return effortSource == null || effortSource == DevMind.ModelProfiles.RequestSource
+                    ? DevMind.ModelProfiles.UnacceptedEffortError(modelId, profile, effort)
+                    : DevMind.ModelProfiles.ConfiguredEffortError(modelId, profile, effort, effortSource);
+            }
+
+            effectiveEffort = effort;
+            modelLine = DevMind.ModelProfiles.TranscriptLine(
+                modelId, profile, DevMind.ModelProfiles.WireWord(profile, effort), thinking: true,
+                configKey: effortSource);
             return null;
         }
 

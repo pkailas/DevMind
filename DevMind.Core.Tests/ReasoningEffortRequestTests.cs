@@ -1,12 +1,18 @@
-// File: ReasoningEffortRequestTests.cs  v1.0
+// File: ReasoningEffortRequestTests.cs  v2.0
 // Copyright (c) iOnline Consulting LLC. All rights reserved.
 //
-// chat_template_kwargs.reasoning_effort on the wire. The Qwen3.8 chat templates (Strata
-// Flash-Next, 27B) read reasoning_effort only when enable_thinking is true and treat an ABSENT
-// value as xhigh — so before this, every thinking-on request silently ran at xhigh.
+// chat_template_kwargs.reasoning_effort on the wire. The kwarg is read only when
+// enable_thinking is true, and what an ABSENT value means belongs to the MODEL, not to
+// DevMind: Qwen3.8 Flash-Next treats it as xhigh, Qwen4-35B-A3B defaults to high. So since
+// H-84 DevMind sends one only when an explicit effort was resolved for THAT model - which
+// words it accepts and which word each sends is ModelProfiles' business, enforced at
+// devmind_task_start - and sends nothing at all otherwise:
 //   * thinking off -> exactly { enable_thinking: false }, no reasoning_effort (unchanged)
-//   * thinking on, option not set -> "medium" (ILlmOptions default member)
-//   * explicit values pass through, normalized to lower case; garbage falls back to medium
+//   * thinking on, no explicit effort -> { enable_thinking: true } and NOTHING else, so the
+//     model's or server's own default applies
+//   * an explicit word is sent as given, trimmed and lower-cased; LlmClient does not
+//     second-guess the vocabulary (ModelProfilesTests covers the table, the job tests cover
+//     the refusal and the wire mapping)
 //   * devmind.json "reasoningEffort" is read by TuiConfig
 
 using System;
@@ -21,7 +27,7 @@ namespace DevMind.Core.Tests
     public class ReasoningEffortRequestTests
     {
         /// <summary>ILlmOptions that does NOT implement ReasoningEffort — exercises the
-        /// interface's default member ("medium").</summary>
+        /// interface's default member, which since H-84 is null: no explicit effort.</summary>
         private class ThinkingOptions : ILlmOptions
         {
             public string SystemPrompt => "You are a test assistant.";
@@ -48,7 +54,7 @@ namespace DevMind.Core.Tests
         /// <summary>Re-implements ILlmOptions so ReasoningEffort is settable.</summary>
         private sealed class EffortOptions : ThinkingOptions, ILlmOptions
         {
-            public string ReasoningEffort { get; set; } = null!;
+            public string? ReasoningEffort { get; set; }
         }
 
         private static async Task<JObject> SendOneAndGetTemplateKwargs(ILlmOptions options)
@@ -92,23 +98,27 @@ namespace DevMind.Core.Tests
         }
 
         [Fact]
-        public async Task ThinkingOn_OptionNotImplemented_SendsMedium()
+        public async Task ThinkingOn_OptionNotImplemented_SendsNoReasoningEffort()
         {
             var ctk = await SendOneAndGetTemplateKwargs(new ThinkingOptions { ShowLlmThinking = true });
 
             Assert.True((bool)ctk["enable_thinking"]!);
-            Assert.Equal("medium", (string?)ctk["reasoning_effort"]);
+            Assert.Null(ctk["reasoning_effort"]);
+            // H-84: exactly one kwarg. The old build sent "medium" here - a Qwen3.8 Flash-Next
+            // rule applied to every model, which qwen4-35b-a3b-ultra refuses.
+            Assert.Single(ctk.Properties());
         }
 
         [Fact]
-        public async Task ThinkingOn_HeadlessOptionsDefault_SendsMedium()
+        public async Task ThinkingOn_HeadlessOptionsDefault_SendsNoReasoningEffort()
         {
             var opts = new HeadlessOptions { ShowLlmThinking = true, ManualContextSize = 32768 };
-            Assert.Equal("medium", opts.ReasoningEffort);
+            Assert.Null(opts.ReasoningEffort);   // no built-in default word any more
             Assert.Equal(LlmServerType.LlamaServer, opts.ServerType); // the template-kwargs branch
 
             var ctk = await SendOneAndGetTemplateKwargs(opts);
-            Assert.Equal("medium", (string?)ctk["reasoning_effort"]);
+            Assert.True((bool)ctk["enable_thinking"]!);
+            Assert.Null(ctk["reasoning_effort"]);
         }
 
         [Theory]
@@ -116,15 +126,17 @@ namespace DevMind.Core.Tests
         [InlineData("xhigh", "xhigh")]
         [InlineData("HIGH", "high")]
         [InlineData(" Medium ", "medium")]
-        [InlineData("turbo", "medium")] // unrecognised -> default, never absent (absent = xhigh)
-        [InlineData("", "medium")]
-        public async Task ThinkingOn_ExplicitEffort_PassedThroughNormalized(string configured, string expected)
+        [InlineData("turbo", "turbo")] // the word is the caller's: LlmClient trims and lower-cases, it does not vet
+        [InlineData("", null)]         // blank = no explicit effort -> the kwarg is absent
+        [InlineData(null, null)]
+        public async Task ThinkingOn_ExplicitEffort_SentAsGiven(string? configured, string? expected)
         {
             var ctk = await SendOneAndGetTemplateKwargs(
                 new EffortOptions { ShowLlmThinking = true, ReasoningEffort = configured });
 
             Assert.True((bool)ctk["enable_thinking"]!);
             Assert.Equal(expected, (string?)ctk["reasoning_effort"]);
+            Assert.Equal(expected == null ? 1 : 2, ctk.Properties().Count());
         }
 
         [Theory]

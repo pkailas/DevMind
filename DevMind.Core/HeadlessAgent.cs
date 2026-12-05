@@ -33,8 +33,12 @@ namespace DevMind
         public bool   ShowDebugOutput          { get; set; } = false;
         public bool   ShowContextBudget        { get; set; } = false;
         public bool   ShowLlmThinking          { get; set; } = false;
-        /// <summary>reasoning_effort sent when <see cref="ShowLlmThinking"/> is on.</summary>
-        public string ReasoningEffort          { get; set; } = DevMind.ReasoningEffort.Default;
+        /// <summary>The word sent as chat_template_kwargs.reasoning_effort when
+        /// <see cref="ShowLlmThinking"/> is on. Null (the default) sends NO reasoning_effort at
+        /// all, so the model's or server's own default applies. For a delegated job this is the
+        /// WIRE word for that job's effort: devmind_task_start resolves it through the model's
+        /// <see cref="ModelProfiles"/> row (H-84) instead of a built-in "medium".</summary>
+        public string ReasoningEffort          { get; set; } = null;
         /// <summary>
         /// DISPLAY switch: whether the model's think blocks stream into the transcript.
         /// This does NOT control generation — that is <see cref="ShowLlmThinking"/>
@@ -45,9 +49,9 @@ namespace DevMind
         public bool?  StreamThinkingToTranscript { get; set; }
         /// <summary>
         /// H-58: when the same test(s) fail three runs in a row and <see cref="ShowLlmThinking"/>
-        /// is off, the harness turns thinking on (effort "medium") until they pass or 15 requests
-        /// have run with it. False = never (devmind_task_start auto_think=false). No effect when
-        /// thinking is already on.
+        /// is off, the harness turns thinking on (no explicit effort, so the model's own default
+        /// applies - H-84) until they pass or 15 requests have run with it. False = never
+        /// (devmind_task_start auto_think=false). No effect when thinking is already on.
         /// </summary>
         public bool   AutoThink                { get; set; } = true;
         /// <summary>
@@ -323,6 +327,10 @@ namespace DevMind
         private ReasoningCutoffCarry _cutoffCarry;
         private bool _jobThinks;
         private string _jobEffort;
+        // H-84: the one line written at the top of every turn's transcript - which model profile
+        // the job resolved to and which effort word is going on the wire (or the warning that the
+        // model has no profile). Set by the job runner from the job; null = nothing to say.
+        private string _transcriptHeaderLine;
 
         private void EmitToTurn(string text)
         {
@@ -400,6 +408,12 @@ namespace DevMind
                 ReasoningCutoff.ResolveMarkers(_options.ReasoningCutoffMarkers), _options.CarryCutoffReasoning);
             // A note built on the previous turn's last iteration was never sent; it stays there.
             _llmClient.SetNextRequestNote(null);
+
+            // H-84: the job-start line, first in this turn's transcript (and, through the progress
+            // sink, in the job's tail). Emitted here - after the per-turn resets above and before
+            // the loop - so it is the first thing the caller reads for the turn.
+            if (!string.IsNullOrWhiteSpace(_transcriptHeaderLine))
+                EmitToTurn(_transcriptHeaderLine + "\n");
 
             // Depth-cap auto-extension: per turn, sized from the cap this turn started with.
             // The cap it raises is restored when the turn ends, so a reused session's next turn
@@ -874,7 +888,12 @@ namespace DevMind
                 if (_autoThink.TryEscalate())
                 {
                     _options.ShowLlmThinking = true;
-                    _options.ReasoningEffort = AutoThinkEscalation.Effort;
+                    // H-84: no explicit effort. The escalation used to force "medium", a Qwen3.8
+                    // template rule applied to whatever model the job runs on (qwen4-35b-a3b-ultra
+                    // raises on it); the request now carries enable_thinking only and the model's
+                    // or server's own default applies. A think:false job has no effort of its own
+                    // to restore, so this is also what de-escalation puts back.
+                    _options.ReasoningEffort = null;
                     string on = $"thinking auto-enabled (repeated failures: {string.Join(", ", repeated)})";
                     _host.RecordHarnessNote(on);
                     EmitToTurn($"[GUARD] {on}\n");
@@ -1039,6 +1058,15 @@ namespace DevMind
         public void SetJobId(string jobId)
         {
             _llmClient.JobId = jobId;
+        }
+
+        /// <summary>H-84: the one line this session writes at the top of every turn's transcript -
+        /// the job's model profile and the effort word going on the wire, or the warning that the
+        /// model has no profile. Set by the job runner before each turn; null or blank writes
+        /// nothing. Headless only.</summary>
+        public void SetTranscriptHeaderLine(string line)
+        {
+            _transcriptHeaderLine = line;
         }
 
         /// <summary>

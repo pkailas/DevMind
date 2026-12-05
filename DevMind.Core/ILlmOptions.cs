@@ -19,11 +19,16 @@ namespace DevMind
         bool ShowContextBudget { get; }
         bool ShowLlmThinking { get; }
 
-        /// <summary>chat_template_kwargs.reasoning_effort sent when <see cref="ShowLlmThinking"/>
-        /// is on (low|medium|high|xhigh; see <see cref="DevMind.ReasoningEffort"/>). Ignored when
-        /// thinking is off. Invalid or blank values fall back to "medium" at request time.
+        /// <summary>The word sent as chat_template_kwargs.reasoning_effort when
+        /// <see cref="ShowLlmThinking"/> is on. Null (the default) or blank sends NO
+        /// reasoning_effort at all - enable_thinking only - so the model's or server's own
+        /// default applies (H-84: there is no built-in default word, because "medium" was a
+        /// Qwen3.8 template rule, not a universal one). A non-null value is sent as given;
+        /// which words a model accepts, and the word each sends, is that model's row in
+        /// <see cref="DevMind.ModelProfiles"/>, resolved by the caller (devmind_task_start
+        /// refuses an effort the model does not accept). Ignored when thinking is off.
         /// Default-implemented so existing option types need not change.</summary>
-        string ReasoningEffort => DevMind.ReasoningEffort.Default;
+        string ReasoningEffort => null;
         ContextEvictionMode ContextEviction { get; }
         int ManualContextSize { get; }
         LlmServerType ServerType { get; }

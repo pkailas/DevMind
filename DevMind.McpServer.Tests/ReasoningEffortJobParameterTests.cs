@@ -4,8 +4,10 @@
 // devmind_task_start reasoning_effort (low|medium|high|xhigh):
 //   * an unknown value rejects the start, listing the allowed values; no job is queued
 //   * supplying it implies think: true (same rule as show_thinking)
-//   * think on with nothing supplied -> "medium", or devmind.json "reasoningEffort" when set;
-//     a per-job value wins over devmind.json
+//   * think on with nothing supplied -> devmind.json "reasoningEffortByModel" for the model,
+//     else the global "reasoningEffort", else NO effort at all (H-84 removed the "medium"
+//     default); an explicit per-job value wins over both (the per-model half is exercised in
+//     ModelProfileJobStartTests, which needs a server that reports a model id)
 //   * think off -> reasoning_effort null in the start response and the result, and the
 //     request carries no reasoning_effort
 //   * continuations inherit it
@@ -117,18 +119,24 @@ namespace DevMind.McpServer.Tests
         }
 
         [Fact]
-        public async Task TaskStart_ThinkOn_NoEffortAnywhere_DefaultsToMedium()
+        public async Task TaskStart_ThinkOn_NoEffortAnywhere_SendsNoReasoningEffort()
         {
-            using var server = new ThinkTokenLlmServer();
+            using var server = new ThinkTokenLlmServer();   // reports qwen4-35b-a3b-ultra (H-84)
             Environment.SetEnvironmentVariable("DEVMIND_ENDPOINT", server.BaseUrl);
             using var mgr = new AgentJobManager();
             var tools = new AgentTaskTools(mgr);
 
+            // Was "medium" here: the Qwen3.8 Flash-Next default sent to every model. Now the
+            // request carries enable_thinking only and the model's own default applies.
             string json = await tools.TaskStart("p", _dir, think: true);
-            Assert.Equal("medium", Parse(json).GetProperty("reasoning_effort").GetString());
+            Assert.Equal(JsonValueKind.Null, Parse(json).GetProperty("reasoning_effort").ValueKind);
 
             var job = await WaitForDone(mgr.List().Single());
-            Assert.Equal("medium", (string?)TemplateKwargs(server).First()["reasoning_effort"]);
+            Assert.Null(job.ReasoningEffort);
+            Assert.Null(job.ReasoningEffortSent);
+            JObject ctk = TemplateKwargs(server).First();
+            Assert.True((bool)ctk["enable_thinking"]!);
+            Assert.Null(ctk["reasoning_effort"]);
         }
 
         [Fact]
@@ -161,10 +169,15 @@ namespace DevMind.McpServer.Tests
         {
             WriteGlobalConfig("{ \"reasoningEffort\": \"XHIGH\" }");
 
-            Assert.Null(AgentTaskTools.ResolveReasoningEffort(null, out string fromConfig));
+            DevMind.TuiConfig config = DevMind.TuiConfig.Load();
+            Assert.Null(AgentTaskTools.ResolveReasoningEffort(
+                null, config, out string? fromConfig, out string? fromKey));
             Assert.Equal("xhigh", fromConfig);
-            Assert.Null(AgentTaskTools.ResolveReasoningEffort("low", out string perJob));
+            Assert.Equal(DevMind.ModelProfiles.GlobalEffortKey, fromKey);
+            Assert.Null(AgentTaskTools.ResolveReasoningEffort(
+                "low", config, out string? perJob, out string? perJobKey));
             Assert.Equal("low", perJob);
+            Assert.Equal(DevMind.ModelProfiles.RequestSource, perJobKey);
 
             // And end to end through a real start.
             using var server = new ThinkTokenLlmServer();
@@ -179,12 +192,16 @@ namespace DevMind.McpServer.Tests
         }
 
         [Fact]
-        public void DevmindJsonInvalidValue_FallsBackToMedium()
+        public void DevmindJsonInvalidValue_ReadsAsNoExplicitEffort()
         {
             WriteGlobalConfig("{ \"reasoningEffort\": \"maximum\" }");
 
-            Assert.Null(AgentTaskTools.ResolveReasoningEffort(null, out string effective));
-            Assert.Equal("medium", effective);
+            // H-84: an unrecognised config value no longer falls back to "medium" - it reads as
+            // no explicit effort (warned about on stderr), so each model runs at its own default.
+            Assert.Null(AgentTaskTools.ResolveReasoningEffort(
+                null, DevMind.TuiConfig.Load(), out string? effective, out string? source));
+            Assert.Null(effective);
+            Assert.Null(source);
         }
 
         // ── continuation inherits ────────────────────────────────────────────
@@ -206,6 +223,9 @@ namespace DevMind.McpServer.Tests
             Assert.NotNull(child);
             Assert.True(child.Think);
             Assert.Equal("xhigh", child.ReasoningEffort);
+            // H-84: the resolved wire word and the model id come with it (this parent was started
+            // through mgr.Start, so no profile was resolved and the word passes through as given).
+            Assert.Equal("xhigh", child.ReasoningEffortSent);
 
             await WaitForDone(child);
             var childKwargs = TemplateKwargs(server).Skip(parentRequests).ToList();

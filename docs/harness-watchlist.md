@@ -806,6 +806,10 @@ Status values: **open**, **parked** (acknowledged, not scheduled), **fixed** (co
   `{enable_thinking:false}`.
 - **Status:** fixed, deployed 1.0.568 (2026-10-04) (commit "Default reasoning_effort to medium when thinking is on; add reasoning_effort
   to devmind_task_start"). Verify: a think:true job's request carries `"reasoning_effort":"medium"`.
+- **Superseded in part by H-84 (2026-12-05):** the "medium" default is gone - "medium" was this template's rule, not a universal one, and
+  qwen4-35b-a3b-ultra raises on it. A think:true job with no explicit effort now carries `{"enable_thinking":true}` and no
+  reasoning_effort, so each model runs at its own default; the per-job `reasoning_effort` and devmind.json "reasoningEffort" remain,
+  validated against the model's ModelProfiles row. See H-84.
 
 ### H-50 - Nudge when the agent pages shell output instead of reading the file
 - **First seen:** 2026-10-01, job-1954: read an old file version as `git show HEAD:<file> | Select-String ... | Select-Object
@@ -1753,6 +1757,7 @@ Status values: **open**, **parked** (acknowledged, not scheduled), **fixed** (co
   (verbatim line -> 5 fail, no name-shape guard -> 1 fail, no "Failed " guard -> 2 fail, restored).
   Full DevMind.Core.Tests: 2268 total, 2267 passed, 1 skipped - baseline 2263/2262/1, +5 new.
 - **Known limits (review job-45, not fixed):** all need a `[FAIL]` more than 20 lines below its test name, never seen in real output. (6a) a test-only run (no build preamble) signs with the raw entry line, elapsed included, so it changes per run; (6b) the same with the adapter banner first signs different failures with the banner; (6c) a deep wrap followed by `Error Message:` signs different failures with that line; (6d) two deep-wrapped failures in one run sign by whichever comes first. 6a-6c match master; 6d is new. Cure if ever needed: use the identity fallback whenever a failed run yields no names, not only when a summary-noise line was picked.
+- **Field note (job-51, 5 Dec, deployed H-82 1.0.641):** rule (b1) took a PASSING test's display name as a compile error - a theory row's fixture text contained `error CS1061:`, so the guard reported a repeated CS1061 that did not exist. The agent saw through it. Possible later fix: skip lines that belong to passed tests (`Passed ...` / `[PASS]`) before rule (b).
 - **Status:** fixed, not yet deployed.
 
 ### H-83 - Every scratchpad update made Strata's Qwen4 engine re-read the whole prompt
@@ -1812,4 +1817,80 @@ Status values: **open**, **parked** (acknowledged, not scheduled), **fixed** (co
   "70596 of 73459", iteration 20 "74608 of 74905". Whether a reminder fired is not visible in the logs (no request
   dump); the requests where one would fall (~55-60K tokens) all resumed. job-46 (plain t1 brief) never used the
   scratchpad, so it proves nothing about H-83.
+- **Status:** fixed, not yet deployed.
+
+### H-84 - DevMind applied Qwen3.8's effort rules to every model
+- **First seen:** 2026-12-05 - read-only research of master 5e80b4c after Strata began serving Qwen4-35B-A3B
+  ("qwen4-35b-a3b-ultra"): its template accepts ONLY xhigh|high|low|off (anything else raises), defaults to high,
+  and has no think-carefully text; Strata silently maps DevMind's "medium" to "high". Swift
+  ("swift-1.5-iq3_xxs", Qwen3.8 Flash-Next) accepts xhigh|medium|low, maps high to xhigh, defaults to xhigh when
+  the kwarg is absent, and its server enforces a reasoning budget of 8000 tokens (ceiling 12000). Neither /props
+  nor /v1/models reports the accepted levels or the default.
+- **Symptom:** DevMind sent effort as chat_template_kwargs {enable_thinking, reasoning_effort} with a hard-coded
+  "medium" default to EVERY model - H-49's fix, right for Qwen3.8 Flash-Next and wrong for everything else. A
+  Qwen4 job asking "medium" would be raised on by its template (Strata's silent mapping to "high" hid it);
+  AutoThink escalation forced "medium"; the job model assumed an effort is never absent when thinking is on; the
+  devmind_task_start description stated Qwen3.8 facts and a stale "3000 tokens" budget. A new model would
+  silently inherit Qwen3.8's rules.
+- **Cause:** one vocabulary and one default for every model: DevMind.Core\ReasoningEffort.cs:18 (Default =
+  "medium"; the header described the Qwen3.8 template only), DevMind.Core\LlmClient.cs:4527 (NormalizeOrDefault
+  on every thinking request), DevMind.McpServer\AgentTaskTools.cs:758-776 (ResolveReasoningEffort: explicit,
+  else devmind.json "reasoningEffort", else "medium"), DevMind.McpServer\AgentJobManager.cs:737 (an effort is
+  never absent when thinking is on), DevMind.Core\RepeatedTestFailures.cs:313 + DevMind.Core\HeadlessAgent.cs:877
+  (auto-think escalation at "medium"), DevMind.McpServer\AgentTaskTools.cs:145-146 (the tool description). The
+  accepted levels and the wire mapping are properties of each model's chat template that no endpoint reports, so
+  nothing in DevMind could tell the models apart.
+- **Fix:** one static table - DevMind.Core\ModelProfiles.cs - keyed by the model id the server reports (the
+  /v1/models id, falling back to /props model_alias/model_path; the id comes from the health probe
+  devmind_task_start already ran per job, so no second probe). Each row holds ONLY what the server cannot tell
+  us: the accepted DevMind effort words and the word sent for each, the model's own default, a
+  reasoning_sent_back note and a reasoning budget note. "No effort given" now sends NO reasoning_effort at all
+  (enable_thinking only), so the model's/server's default applies: ReasoningEffort.Default and NormalizeOrDefault
+  are gone (NormalizeOrNull replaces them), ILlmOptions.ReasoningEffort defaults to null, LlmClient sends the
+  kwarg only when a non-blank word was resolved, and AutoThink escalation sends none. An explicit effort the
+  model's row does not accept REFUSES the job start, naming the id and its accepted words - never remapped; an id
+  with no row refuses a think job with the three ways out (add a row / devmind.json "modelProfileAliases" -
+  exact, case-insensitive, one hop, no substring matching - / start with think:false); thinking off with an
+  unknown model is allowed (enable_thinking:false only) with a one-line warning in the transcript. Every turn's
+  transcript opens with "[MODEL] <id> -> profile <name>; effort <word sent | server default | thinking off, no
+  effort sent>". Reachability errors behave exactly as before. The table as implemented:
+
+  | id | name | accepted -> sent | default | reasoning_sent_back | budget |
+  |---|---|---|---|---|---|
+  | qwen4-35b-a3b-ultra | Qwen4-35B-A3B | low->low, high->high, xhigh->xhigh (medium refused) | high | needed for prompt reuse; DevMind drops it, the Strata local patch puts it back | none configured |
+  | swift-1.5-iq3_xxs | Qwen3.8-Flash-Next | low->low, medium->medium, high->xhigh, xhigh->xhigh | xhigh | not needed | 8000 tokens enforced by the server (ceiling 12000) |
+
+  Context window stays from /props (already read) - not in the table.
+- **Tests:** ModelProfilesTests (Core, 36) - both rows, the alias map (exact/case-insensitive/one hop, through
+  DEVMIND_GLOBAL_DIR), WireWord mapping, and the refusal/warning/transcript wording. ModelProfileJobStartTests
+  (McpServer, 22) - end to end through the real AgentJobManager + stub server: Qwen4 + medium refused (no job
+  queued, no request sent), Qwen4 accepted words reach the wire, Qwen4 + no effort -> {enable_thinking:true} and
+  nothing else, Swift + high -> "xhigh" on the wire while the response still echoes "high", unknown id + think
+  refused, unknown id + think:false allowed + warning, the alias map end to end, and ReadModelId parsing.
+  Updated: ReasoningEffortRequestTests v2.0 (the two "SendsMedium" tests became "SendsNoReasoningEffort"; the
+  pass-through theory now expects the word as given - LlmClient trims and lower-cases, it does not vet),
+  ReasoningEffortJobParameterTests (DefaultsToMedium -> SendsNoReasoningEffort; an invalid devmind.json value now
+  reads as no explicit effort), RepeatedTestFailureTests (the escalated request asserts no effort), and the
+  ThinkTokenLlmServer stub now reports a model id from /v1/models (default qwen4-35b-a3b-ultra; serialized, so a
+  GGUF-path id survives). Mutation-checked: removing both refusals fails exactly the 4 refusal tests; restoring
+  LlmClient's unconditional "medium" fails 5 Core + 2 McpServer "no effort" tests; both restored, green.
+- **Totals:** DevMind.Core.Tests 2311 total, 2310 passed, 1 skipped (the pre-existing live-MCP smoke gate) -
+  baseline 2274 derived (2311 - 36 new - 1 new theory row), +37. DevMind.McpServer.Tests 424 total, 423 passed,
+  1 skipped (McpJobSmokeTests, the pre-existing live-comfy gate) - baseline 402 derived, +22.
+  TranscriptDirOverrideTests passed this run (the known environmental flake did not fire).
+- **Follow-up (review job-50):** devmind.json "reasoningEffortByModel" - a per-model default effort for a job that
+  names none. Precedence: an explicit reasoning_effort, then a "reasoningEffortByModel" entry for the model (the id
+  the server reported, else the "modelProfileAliases" target it maps onto), then the global "reasoningEffort", then
+  nothing. One global word cannot fit two templates: "medium" is what swift-1.5-iq3_xxs wants and what
+  qwen4-35b-a3b-ultra refuses. A word that came from the file is refused NAMING THE KEY it came from ("omit
+  reasoning_effort" is not advice while the file keeps supplying it), and the [MODEL] line says "; effort medium
+  (devmind.json reasoningEffortByModel)". Keys and values are trimmed, an out-of-vocabulary word is warned about and
+  dropped, and devmind.json is loaded once per start and passed down (it was read up to three times).
+  UnknownProfileError no longer pastes its "(the server reported no model id)" placeholder into a JSON alias
+  example, and "modelProfileAliases" keys and values are trimmed at parse. ModelProfilesTests +11,
+  ModelProfileJobStartTests +7: Core 2322 total / 2321 passed / 1 skipped (baseline 2311); McpServer 431 total /
+  430 passed / 1 skipped (baseline 424) - the TranscriptDirOverrideTests environmental flake failed the run before
+  and passed the next with no code change. Mutation-checked: swapping the per-model lookup order fails exactly
+  1 Core + 1 McpServer test; making the refusal ignore the word's source fails exactly the 2 source-aware refusal
+  tests; both restored, green.
 - **Status:** fixed, not yet deployed.

@@ -4514,17 +4514,21 @@ namespace DevMind
                 //     template medium injects NO instruction text (only 'xhigh' and 'low' have
                 //     branches; medium falls through empty) — an abstention, not a middle.
                 //   * reasoning_effort CAN be set per request via chat_template_kwargs, unlike
-                //     the budget. The Qwen3.8 templates (Strata Flash-Next, 27B) default to xhigh
-                //     when the kwarg is absent, so it is sent explicitly whenever thinking is on
-                //     (option default "medium"); with thinking off the template never reads it,
-                //     so the request stays exactly {enable_thinking:false}.
+                //     the budget. H-84: it is sent ONLY when an explicit effort was resolved for
+                //     THIS model (ILlmOptions.ReasoningEffort - devmind_task_start normalizes it
+                //     against the model's ModelProfiles row and refuses a word the model does not
+                //     accept). Null/blank sends no reasoning_effort at all, so the model's or the
+                //     server's own default applies. The old unconditional "medium" was a Qwen3.8
+                //     Flash-Next rule applied to every backend: qwen4-35b-a3b-ultra raises on it.
+                //     With thinking off the template never reads it, so the request stays exactly
+                //     {enable_thinking:false}.
                 var templateKwargs = new JObject
                 {
                     ["enable_thinking"] = _options.ShowLlmThinking
                 };
-                if (_options.ShowLlmThinking)
+                if (_options.ShowLlmThinking && !string.IsNullOrWhiteSpace(_options.ReasoningEffort))
                 {
-                    templateKwargs["reasoning_effort"] = ReasoningEffort.NormalizeOrDefault(_options.ReasoningEffort);
+                    templateKwargs["reasoning_effort"] = _options.ReasoningEffort.Trim().ToLowerInvariant();
                 }
                 request["chat_template_kwargs"] = templateKwargs;
                 if (_options.ShowLlmThinking && ServerType == LlmServerType.Vllm)

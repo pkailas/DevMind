@@ -1,13 +1,22 @@
-// File: ReasoningEffort.cs  v1.0
+// File: ReasoningEffort.cs  v1.1
 // Copyright (c) iOnline Consulting LLC. All rights reserved.
 //
-// The reasoning_effort chat-template kwarg sent alongside enable_thinking=true.
-// Qwen3.8 templates (Flash-Next / 27B) read it only when thinking is on:
-//   xhigh  — injects a "think carefully" system line (the template DEFAULT when the kwarg is absent)
-//   high   — mapped to xhigh by the template
-//   medium — injects nothing
-//   low    — injects a "keep thinking brief" line
-// DevMind defaults to medium so think:true no longer silently runs at xhigh.
+// The reasoning_effort chat-template kwarg sent alongside enable_thinking=true, and
+// the DevMind vocabulary that value is written in: low | medium | high | xhigh.
+//
+// Those four words are DevMind's, not a promise about any one model. Which of them a
+// model accepts, which word goes on the wire for each, and what the model runs at when
+// no effort is sent are properties of its chat template - no endpoint reports them -
+// and they live in the table in ModelProfiles.cs. qwen4-35b-a3b-ultra (Strata) takes
+// only low | high | xhigh and RAISES on medium; swift-1.5-iq3_xxs (Qwen3.8
+// Flash-Next) takes low | medium | high | xhigh and sends xhigh for high. Read the
+// table, never a model's name, before reasoning about an effort value (H-84).
+//
+// There is deliberately no default here. "No effort given" means send no
+// reasoning_effort at all - enable_thinking only - so the model's or server's own
+// default applies; devmind.json "reasoningEffort" is an explicit default when the
+// operator sets one. devmind_task_start refuses an effort the model's row does not
+// accept instead of remapping it.
 
 using System;
 
@@ -15,9 +24,9 @@ namespace DevMind
 {
     public static class ReasoningEffort
     {
-        public const string Default = "medium";
-
-        /// <summary>Accepted values, lower case, in increasing effort.</summary>
+        /// <summary>The DevMind vocabulary, lower case, in increasing effort. Which of these a
+        /// given model accepts is that model's row in <see cref="ModelProfiles"/> - the list is
+        /// the union over models, not any one template's.</summary>
         public static readonly string[] Allowed = { "low", "medium", "high", "xhigh" };
 
         /// <summary>"low, medium, high, xhigh" — for error messages and descriptions.</summary>
@@ -37,8 +46,12 @@ namespace DevMind
             return true;
         }
 
-        /// <summary>The normalized value, or <see cref="Default"/> when it is absent or invalid.</summary>
-        public static string NormalizeOrDefault(string value)
-            => TryNormalize(value, out string n) ? n : Default;
+        /// <summary>The normalized value, or null when it is absent or is not one of
+        /// <see cref="Allowed"/>. Null means "no explicit effort": the request then carries
+        /// enable_thinking only and the model's own default applies. There is no built-in
+        /// default word (H-84) - a model that does not accept one is refused at job start
+        /// rather than given a substitute.</summary>
+        public static string NormalizeOrNull(string value)
+            => TryNormalize(value, out string n) ? n : null;
     }
 }

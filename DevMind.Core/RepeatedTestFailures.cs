@@ -10,8 +10,9 @@
 //   RepeatedTestFailureGuard  the same failing test name(s) in 3 consecutive test runs ->
 //                             one harness note (once per distinct set, once per streak).
 //   AutoThinkEscalation       when that note fires on a think=false job, thinking is turned on
-//                             at effort "medium" until the tests pass or 15 requests have run
-//                             with it, whichever comes first.
+//                             until the tests pass or 15 requests have run with it, whichever
+//                             comes first. No effort is sent with it (H-84): the escalation must
+//                             not impose one model's rule on whichever model the job runs on.
 
 using System;
 using System.Collections.Generic;
@@ -308,9 +309,6 @@ namespace DevMind
     {
         /// <summary>Requests sent with auto-enabled thinking before it is turned off again.</summary>
         public const int MaxIterations = 15;
-
-        /// <summary>The reasoning effort auto-enabled thinking runs at.</summary>
-        public const string Effort = "medium";
 
         /// <summary>False when the job already thinks, or was started with auto_think=false.</summary>
         public bool Allowed { get; }

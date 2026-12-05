@@ -56,11 +56,31 @@ namespace DevMind.McpServer
         /// heartbeat lines mark visible silence (also wins over the env var). A continuation
         /// inherits the parent's setting, including an inherited null (same rule as Think).
         public bool? ShowThinking { get; init; }
-        /// <summary>Effective chat_template_kwargs.reasoning_effort (low|medium|high|xhigh,
+        /// <summary>The DevMind reasoning-effort word this job asked for (low|medium|high|xhigh,
         /// normalized) when <see cref="Think"/> is on; null when thinking is off (the template
-        /// never reads it then). Resolved at start: per-job value, else devmind.json
-        /// "reasoningEffort", else "medium". A continuation inherits the parent's value.</summary>
+        /// never reads it then), and null when thinking is on with NO explicit effort - the
+        /// model's or server's own default then applies (H-84 removed the built-in "medium", a
+        /// Qwen3.8 template rule). The config defaults - devmind.json "reasoningEffortByModel"
+        /// for this model, else the global "reasoningEffort" - are resolved by devmind_task_start
+        /// (AgentTaskTools), NOT by AgentJobManager.Start; an in-process Start call gets no config
+        /// default and simply carries whatever value it is handed. A continuation inherits the
+        /// parent's value.</summary>
         public string? ReasoningEffort { get; init; }
+        /// <summary>H-84: the word actually sent as chat_template_kwargs.reasoning_effort -
+        /// <see cref="ReasoningEffort"/> mapped through the model's <see cref="ModelProfiles"/>
+        /// row (Swift sends "xhigh" for "high"; Qwen4 is the identity), or null when no effort is
+        /// sent at all. A continuation inherits the parent's.</summary>
+        public string? ReasoningEffortSent { get; init; }
+        /// <summary>H-84: the model id the server reported for this job (the /v1/models id, else
+        /// /props model_alias), read by devmind_task_start's health probe - the key the profile
+        /// table is looked up by. Null when the job was started inside the process (no probe ran)
+        /// or the server reported nothing. A continuation inherits the parent's.</summary>
+        public string? ServerModelId { get; init; }
+        /// <summary>H-84: the one "[MODEL] ..." line written at the top of the job's transcript -
+        /// which profile the model resolved to and which effort word is going on the wire, or the
+        /// warning that the model has no profile. Null when there is nothing to say (no model id
+        /// was reported). A continuation inherits the parent's.</summary>
+        public string? ModelLine { get; init; }
         /// <summary>H-58: let the harness turn thinking on when the same tests keep failing
         /// (default true). Only matters when <see cref="Think"/> is off. A continuation inherits
         /// the parent's value.</summary>
@@ -719,8 +739,28 @@ namespace DevMind.McpServer
             bool noExecute = false, bool runTestBaseline = true, bool? showThinking = null,
             IReadOnlyList<McpServerConfig>? mcpServers = null, string? reasoningEffort = null,
             bool autoThink = true, bool autoExtend = true, int maxExtensions = 2,
-            bool carryCutoffReasoning = true)
+            bool carryCutoffReasoning = true,
+            string? serverModelId = null, string? modelLine = null, DevMind.TuiConfig? config = null)
         {
+            // H-84: the effort this job sends. Null when thinking is off, and null when thinking
+            // is on with no effort at all (per-job value, else devmind.json "reasoningEffortByModel"
+            // for this model, else the global "reasoningEffort", else none) - the request then
+            // carries enable_thinking only and the model's or the server's own default applies.
+            // ReasoningEffortSent is that word mapped through the model's profile row. With no
+            // model id there is no row to map through, so the word goes as it is:
+            // devmind_task_start resolves the profile and refuses a word the model does not accept
+            // BEFORE it calls in here.
+            string? effort = think ? DevMind.ReasoningEffort.NormalizeOrNull(reasoningEffort) : null;
+
+            // devmind_task_start hands down the config it loaded once for this start, so the alias
+            // hop does not read devmind.json a second time; a direct call (tests, an in-process
+            // host) resolves the aliases itself, exactly as before.
+            DevMind.ModelProfile profile = config == null
+                ? DevMind.ModelProfiles.Find(serverModelId)
+                : DevMind.ModelProfiles.Find(serverModelId, config.ModelProfileAliases);
+            string? sent = think ? DevMind.ModelProfiles.WireWord(profile, effort) : null;
+            string? model = string.IsNullOrWhiteSpace(serverModelId) ? null : serverModelId.Trim();
+
             var job = new AgentJob
             {
                 Id = NextJobId(),
@@ -732,9 +772,10 @@ namespace DevMind.McpServer
                 VerifyBuild = verifyBuild,
                 Think = think,
                 ShowThinking = showThinking,
-                // Null when thinking is off; otherwise the given value, normalized, or "medium"
-                // (never absent — the Qwen3.8 templates treat absent as xhigh).
-                ReasoningEffort = think ? DevMind.ReasoningEffort.NormalizeOrDefault(reasoningEffort) : null,
+                ReasoningEffort = effort,
+                ReasoningEffortSent = sent,
+                ServerModelId = model,
+                ModelLine = modelLine ?? DevMind.ModelProfiles.TranscriptLine(model, profile, sent, think),
                 AutoThink = autoThink,
                 CarryCutoffReasoning = carryCutoffReasoning,
                 AutoExtend = autoExtend,
@@ -826,6 +867,12 @@ namespace DevMind.McpServer
                 // Inherited with Think (no per-continuation override: the session's options
                 // keep the parent's value, which is what the request actually sends).
                 ReasoningEffort = parent.ReasoningEffort,
+                // H-84: the resolved wire word, the model id the parent's probe reported and the
+                // [MODEL] line it composed come with it - a continuation runs on the same server
+                // and the same model, and devmind_task_continue does not probe again.
+                ReasoningEffortSent = parent.ReasoningEffortSent,
+                ServerModelId = parent.ServerModelId,
+                ModelLine = parent.ModelLine,
                 AutoThink = parent.AutoThink, // inherited with Think (H-58)
                 CarryCutoffReasoning = carryCutoffReasoning ?? parent.CarryCutoffReasoning, // H-71
                 AutoExtend = parent.AutoExtend,
@@ -1102,9 +1149,11 @@ namespace DevMind.McpServer
                             // (see LlmClient.BuildRequestJson) — false = the model does not
                             // generate think blocks at all for this session.
                             ShowLlmThinking = job.Think,
-                            // chat_template_kwargs.reasoning_effort, sent only while thinking
-                            // is on (null when off -> the option default, never sent).
-                            ReasoningEffort = job.ReasoningEffort ?? DevMind.ReasoningEffort.Default,
+                            // chat_template_kwargs.reasoning_effort: the WIRE word for this job's
+                            // effort (H-84 - ReasoningEffortSent, mapped through the model's
+                            // profile row), sent only while thinking is on. Null sends nothing at
+                            // all, so the model's or server's own default applies.
+                            ReasoningEffort = job.ReasoningEffortSent,
                             // H-58: the harness may turn thinking on for repeated test failures.
                             AutoThink = job.AutoThink,
                             // H-71: carry a thinking-budget cut-off into the next request.
@@ -1154,6 +1203,12 @@ namespace DevMind.McpServer
                         // backend needs on this turn's requests.
                         session.SetJobId(job.Id);
                     }
+
+                    // H-84: the job-start line - which profile the model resolved to and which
+                    // effort word is going on the wire, or the warning that it has no profile.
+                    // Emitted at the top of this turn's transcript (and its tail), on a reused
+                    // session too: every turn of a conversation says what it is running as.
+                    session.SetTranscriptHeaderLine(job.ModelLine);
 
                     // External MCP servers (mcp_servers): started and awaited BEFORE the first
                     // LLM request, so the tools are in that request. A server that fails is

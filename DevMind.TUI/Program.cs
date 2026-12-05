@@ -444,8 +444,11 @@ namespace DevMind
                 options.AgenticContextLimitPercent = _config.ContextLimitPercent;
 
             // Reasoning effort sent while /think (or /t) has thinking on: devmind.json
-            // "reasoningEffort", else "medium". No slash command — config-only.
-            options.ReasoningEffort = ReasoningEffort.NormalizeOrDefault(_config.ReasoningEffort);
+            // "reasoningEffort", else NONE - the request then carries enable_thinking only and the
+            // model's or server's own default applies (H-84: the old "medium" fallback was a
+            // Qwen3.8 Flash-Next template rule, and qwen4-35b-a3b-ultra raises on it). An
+            // unrecognised value reads as none. No slash command — config-only.
+            options.ReasoningEffort = ReasoningEffort.NormalizeOrNull(_config.ReasoningEffort);
 
             // Context file discovery.
             string devMindContext = LoadContextFile(options.WorkingDirectory);

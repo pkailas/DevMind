@@ -56,8 +56,10 @@ namespace DevMind
         public bool   ShowDebugOutput          { get; set; } = false;
         public bool   ShowContextBudget        { get; set; } = true;
         public bool   ShowLlmThinking          { get; set; } = false;
-        /// <summary>reasoning_effort sent while thinking is on; set from devmind.json at startup.</summary>
-        public string ReasoningEffort          { get; set; } = DevMind.ReasoningEffort.Default;
+        /// <summary>The word sent as chat_template_kwargs.reasoning_effort while thinking is on;
+        /// set from devmind.json "reasoningEffort" at startup. Null (the default) sends no
+        /// reasoning_effort at all, so the model's or server's own default applies (H-84).</summary>
+        public string ReasoningEffort          { get; set; } = null;
         public ContextEvictionMode ContextEviction { get; set; } = ContextEvictionMode.Balanced;
         public int    ManualContextSize        { get; set; } = 0;
         public LlmServerType ServerType        { get; set; } = LlmServerType.LlamaServer;
