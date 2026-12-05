@@ -1649,3 +1649,66 @@ Status values: **open**, **parked** (acknowledged, not scheduled), **fixed** (co
   per-run half of the assertion (the log IS in `perRun`) as it is - only the global-side "must not be there"
   check needs the unique marker.
 - **Status:** open.
+
+### H-82 - The thrash guard counted a successful build's "0 Error(s)" line as a repeated failure
+- **First seen:** 2026-12-05 - job-37 (Parsely). The brief required mutation checks: break the code on purpose, run
+  `dotnet build -v q; dotnet test`, confirm the test fails, restore. Three DIFFERENT deliberate mutations failed three DIFFERENT
+  tests in different assemblies, yet the guard injected "STOP. The SAME failure has now occurred 3 times in a row:\n0 Error(s)".
+  job-37 was NUDGED once (transcript line 4841) and completed - it was NOT killed. Evidence:
+  `G:\DevMind_Tracing\training_job-37_20261205.jsonl` record 36; transcript
+  `H:\Temp\devmind\tasks\job-37-20261205-101702.log` lines 4658-4841 (nudge at 4841; the job ran to "Task complete").
+- **Symptom:** every iteration's shell output was a combined build+test run carrying the SUCCESSFUL build's summary
+  ("    0 Error(s)") ahead of the test failures, so the thrash guard saw one and the same signature three times running and
+  treated three different failing tests as one repeated failure. job-37 itself was nudged once and completed - it was NOT
+  killed. The risk is prospective: the guard stops the job at 5 once the research nudge is spent, and briefs routinely have
+  4+ mutation checks in a row, so a correct job could reach the abort threshold.
+- **Cause:** `LoopDriver.NormalizeFailureSignature` (DevMind.Core\LoopDriver.cs, ~667-683 before the fix; called from ~286) took
+  the first output line containing "error" (case-insensitive). For build+test output that line is always the successful build's
+  "0 Error(s)" summary, so every failing test run got the same signature. The thresholds (ThrashNudgeThreshold 3 /
+  ThrashAbortThreshold 5, ~65-66), the counting (~282-309), the abort (~370-379) and the injected message were all correct -
+  only the signature was wrong.
+- **Fixture correction (independent review S1):** the first fix pass was tested against a FABRICATED fixture - a classic
+  VSTest "  Failed Name [12 ms]" shape - that claimed to be what job-37 ran. It was not. The field output is xUnit v2
+  through VSTest: each failure is a line like "[xUnit.net 00:00:01.72]     Ns.Cls.Method(args...) [FAIL]", long names
+  console-wrapped onto the next line before " [FAIL]", and there is NO "  Failed Name [dur]" line anywhere. That shape was
+  not recognised by `TestRunOutcome.Parse`, so rule (a) never fired on the real output: the three verbatim runs signed as
+  "Build succeeded." / "Build succeeded." / "Error Message:" and runs 1 and 2 - which failed DIFFERENT tests - collided.
+  The field case was not fixed by the first pass. The three verbatim outputs are saved at
+  `H:\Temp\devmind\job37-run1..3.txt` and are now embedded byte-for-byte (CRLF included) in
+  `LoopDriverFailureSignatureTests`.
+- **Fix:** the signature now identifies the failure instead of the tool output around it, in this order: (a) if the output is a
+  test run with failing tests - read by `TestRunOutcome.Parse` in RepeatedTestFailures.cs, no second parser - the
+  signature is the failing test names (sorted, joined), so the same failing test(s) still match and different ones do not;
+  (b) otherwise the first real error line: a line containing "error" that is NOT a zero-count summary ("0 Error(s)",
+  "0 error(s)", "    0 Error(s)", "Build succeeded.", "0 failed" and similar; a line carrying any non-zero counter is never a
+  summary), preferring an actual `error CSxxxx:` / `error MSBxxxx:` diagnostic over a count line when both exist (a non-zero
+  "3 Error(s)" count is still an error line when no diagnostic is present); (c) otherwise the first non-empty line, unchanged.
+  Whitespace collapsing and the 240-char cap are unchanged. Thresholds, counting logic, the injected message text and what
+  resets the counter are untouched, so real thrashing is still caught: the same failing test three times, or the same compiler
+  error three times, still produce identical signatures. `NormalizeFailureSignature` became `internal static` (DevMind.Core.csproj
+  already grants InternalsVisibleTo to DevMind.Core.Tests) so the rule is tested directly.
+- **Parser extension (this pass):** `TestRunOutcome.Parse` now recognises the xUnit v2 shape "[xUnit.net <elapsed>]
+  <FullyQualifiedName>(<args>...) [FAIL]", including the console-wrapped form where "[FAIL]" lands on a continuation line.
+  It is scanned line by line and gated on the "[FAIL]" marker, so the xUnit adapter's own progress lines (banner,
+  "Discovering:", "Discovered:", "Starting:") - which share the "[xUnit.net ...]" prefix but are not failures - do not
+  become fake failures. The identity of a failing test is the fully qualified method name WITHOUT the argument list
+  (everything between the "[xUnit.net ...]" prefix and the first "(" or " [FAIL]"), so the same theory failing on a
+  different data row is the same identity and a different method is not; durations are never part of it. The existing
+  VSTest pattern was changed to the same identity rule, so a classic "  Failed Ns.Cls.M(line: \"0 Error(s)\") [< 1 ms]"
+  theory failure - whose argument list contains spaces - is now signed by method name too. The parser also feeds the H-58
+  repeated-failure guard / auto-think escalation; the change only ADDS recognised shapes (its existing tests pass
+  unchanged).
+- **Tests:** Core `LoopDriverFailureSignatureTests` (28 cases) built around the THREE VERBATIM job-37 outputs embedded as
+  constants (byte-for-byte from `job37-run1..3.txt`, CRLF and wrapped lines included): the three runs give three different
+  signatures, each the failing test name(s) (run 1's two names join to 241 chars, so its signature is the join capped at
+  240), run 1 and run 2 differ, and none is signed by "Build succeeded." / "0 Error(s)" / "Error Message:"; driven through
+  the real LoopDriver, the three verbatim outputs keep RepeatedFailureCount at 1 with no research directive injected. The
+  same xUnit v2 failure twice (different elapsed, different theory args) signs identically; a classic VSTest theory failure
+  with spaces in its argument list signs by method name. The old fabricated "what job-37 ran" fixture is relabelled as the
+  classic-VSTest shape it actually is. `RepeatedTestFailureGuardTests` gains five parser tests for the new shapes (same-line,
+  wrapped, same-theory-different-rows, adapter progress lines are not failures, VSTest theory with spaces); the H-58
+  session tests are unchanged and pass. Mutation check: commenting out the new xUnit v2 recognition fails 5 of the 7
+  targeted tests - the verbatim three-run case among them (it saw only 2 distinct signatures: runs 1 and 2 collided, exactly
+  the field bug); restored, all 10 green. Full DevMind.Core.Tests: 2255 total, 2254 passed, 1 skipped (pre-existing
+  live-MCP smoke gate).
+- **Status:** fixed, not yet deployed.

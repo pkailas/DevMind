@@ -26,8 +26,10 @@ namespace DevMind
         /// <summary>True when the run reported no failures.</summary>
         public bool Passed { get; }
 
-        /// <summary>The failing test names, sorted ordinal. Empty for a passing run, and also
-        /// for a failing run whose output names no tests (quiet verbosity).</summary>
+        /// <summary>The failing test identities, sorted ordinal: fully qualified method names
+        /// WITHOUT argument lists, so the same theory failing on a different data row is the same
+        /// identity. Durations are never part of it. Empty for a passing run, and also for a
+        /// failing run whose output names no tests (quiet verbosity).</summary>
         public IReadOnlyList<string> FailedTests { get; }
 
         public TestRunOutcome(bool passed, IReadOnlyList<string> failedTests)
@@ -37,9 +39,24 @@ namespace DevMind
         }
 
         // VSTest console logger: "  Failed Ns.Class.Method [70 ms]". The trailing duration is
-        // what tells it apart from "Failed to load prune package data ..." restore noise.
+        // what tells it apart from "Failed to load prune package data ..." restore noise. The
+        // identity of a failing test is the method name WITHOUT the argument list - everything
+        // between "Failed " and either "(" (theory args) or the duration bracket - so a theory
+        // failing on a different data row is still the same failure, and argument lists that
+        // contain spaces (  Failed Ns.Cls.M(line: "0 Error(s)") [< 1 ms]) are recognised.
         private static readonly Regex VsTestFailed = new Regex(
-            @"^\s*Failed\s+(\S+)\s+\[[^\]\r\n]*\]\s*$", RegexOptions.Multiline | RegexOptions.Compiled);
+            @"^\s*Failed\s+(?<name>[^\(\s]+?)(?:\([^\r\n]*\)\s*|\s+)\[[^\]\r\n]*\]\s*$",
+            RegexOptions.Multiline | RegexOptions.Compiled);
+
+        // xUnit v2 through the VSTest console logger - what `dotnet test` actually prints for an
+        // xUnit v2 project (job-37's real shape). A failure line looks like
+        //   "[xUnit.net 00:00:01.72]     Ns.Cls.Method(args...) [FAIL]"
+        // and the console wraps long lines, so "[FAIL]" can land on a continuation line after the
+        // prefix line. This is deliberately NOT a single-line regex: the "[FAIL]" marker is what
+        // tells a failure apart from the adapter's own progress lines ("xUnit.net VSTest Adapter
+        // ...", "Discovering: ...", "Starting: ..."), which carry the same "[xUnit.net ...]"
+        // prefix but are not failures, and that marker can sit on the next line. The shape is
+        // therefore scanned line by line in AddXUnitV2Failures below.
 
         // Microsoft.Testing.Platform (xUnit v3 / MSTest runner): "failed Ns.Class.Method (12ms)".
         private static readonly Regex MtpFailed = new Regex(
@@ -64,11 +81,60 @@ namespace DevMind
             if (string.IsNullOrEmpty(toolOutput) || !RunSummary.IsMatch(toolOutput)) return null;
 
             var failed = new SortedSet<string>(StringComparer.Ordinal);
-            foreach (Match m in VsTestFailed.Matches(toolOutput)) failed.Add(m.Groups[1].Value);
+            foreach (Match m in VsTestFailed.Matches(toolOutput)) failed.Add(m.Groups["name"].Value);
+            AddXUnitV2Failures(toolOutput, failed);
             foreach (Match m in MtpFailed.Matches(toolOutput)) failed.Add(m.Groups[1].Value);
 
             bool passed = failed.Count == 0 && !FailedSummary.IsMatch(toolOutput);
             return new TestRunOutcome(passed, failed.ToList());
+        }
+
+        // xUnit v2 failure lines carry the "[xUnit.net <elapsed>]" prefix and a "[FAIL]" marker.
+        // The "[FAIL]" marker is what tells a failure apart from the adapter's own progress lines
+        // ("xUnit.net VSTest Adapter ...", "Discovering: ...", "Starting: ..."), which share the
+        // prefix but are not failures. The console wraps long lines, so "[FAIL]" can land on a
+        // continuation line after the prefix line. The identity of a failing test is the method
+        // name WITHOUT the argument list - the text between the prefix and the first "(" or
+        // " [FAIL]" - so the same theory method failing again matches even when its data row
+        // differs, and a different method does not. Durations are never part of the identity.
+        private const string XUnitV2Prefix = "[xUnit.net ";
+        private const int XUnitV2WrapLines = 4;   // how far past the prefix line to look for "[FAIL]"
+
+        private static void AddXUnitV2Failures(string toolOutput, SortedSet<string> failed)
+        {
+            string[] lines = toolOutput.Split('\n');
+            for (int i = 0; i < lines.Length; i++)
+            {
+                string line = lines[i].TrimEnd('\r');
+                if (!line.StartsWith(XUnitV2Prefix, StringComparison.Ordinal)) continue;
+                int close = line.IndexOf(']');
+                if (close < 0) continue;
+                string rest = line.Substring(close + 1);
+
+                bool isFailure = rest.Contains("[FAIL]", StringComparison.Ordinal);
+                if (!isFailure)
+                {
+                    // Wrapped form: "[FAIL]" is on a following line that does not itself start a
+                    // new "[xUnit.net ...]" entry.
+                    int limit = Math.Min(lines.Length, i + 1 + XUnitV2WrapLines);
+                    for (int j = i + 1; j < limit; j++)
+                    {
+                        string next = lines[j].TrimEnd('\r');
+                        if (next.StartsWith(XUnitV2Prefix, StringComparison.Ordinal)) break;
+                        if (next.Contains("[FAIL]", StringComparison.Ordinal)) { isFailure = true; break; }
+                    }
+                }
+                if (!isFailure) continue;
+
+                // Identity: everything between the prefix and the first "(" or " [FAIL]".
+                int paren = rest.IndexOf('(');
+                int failMarker = rest.IndexOf("[FAIL]", StringComparison.Ordinal);
+                int cut = rest.Length;
+                if (paren >= 0 && (failMarker < 0 || paren < failMarker)) cut = paren;
+                else if (failMarker >= 0) cut = failMarker;
+                string name = rest.Substring(0, cut).Trim();
+                if (name.Length > 0) failed.Add(name);
+            }
         }
     }
 

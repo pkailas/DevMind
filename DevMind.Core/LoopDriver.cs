@@ -658,28 +658,108 @@ namespace DevMind
             return LoopIterationResult.MakeTerminal(assistantResponse, outcome, result, toolCalls, terminalReason);
         }
 
+        // ── Failure-signature vocabulary (H-82) ────────────────────────────────
+        // The signature has to identify the FAILURE, not the tool output around it.
+
+        /// <summary>The signature cap, unchanged from the original normaliser.</summary>
+        private const int SignatureCap = 240;
+
+        /// <summary>A real compiler/MSBuild diagnostic: "error CS0103: ...", "error MSB3026: ...".
+        /// Preferred over a count line when the output holds both.</summary>
+        private static readonly Regex DiagnosticLine = new Regex(
+            @"\berror\s+[A-Za-z]{2,}\d+\s*:", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        /// <summary>A NON-zero count of errors/warnings/failures: "3 Error(s)", "Failed: 1",
+        /// "2 errors". Its presence means the line reports something that went wrong.</summary>
+        private static readonly Regex NonZeroCount = new Regex(
+            @"\b[1-9]\d*\s*(?:errors?|warnings?|failures?)\b" +
+            @"|(?:errors?|warnings?|failures?|failed)\s*[:=]?\s*\(?\s*[1-9]\d*\b",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        /// <summary>A ZERO-count summary: "Build succeeded.", "    0 Error(s)", "0 errors",
+        /// "Failed: 0". Every counter on such a line is zero, so the line reports the ABSENCE
+        /// of a failure — MSBuild prints one at the end of every successful build.</summary>
+        private static readonly Regex ZeroCountSummary = new Regex(
+            @"^\s*build succeeded\b" +
+            @"|\b0\s*(?:errors?|warnings?|failures?|failed)\b" +
+            @"|(?:errors?|warnings?|failures?|failed)\s*[:=]?\s*\(?\s*0\b",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
         /// <summary>
-        /// Reduces raw failure output to a comparable one-line signature: the first
-        /// line mentioning "error" (else the first non-empty line), whitespace-collapsed
-        /// and capped. Two iterations with the same signature are fighting the same
-        /// failure, whatever tools they used to get there.
+        /// Reduces raw failure output to a comparable one-line signature: WHICH failure this is,
+        /// not which tool printed it. In order —
+        ///   (a) a test run with failing tests: the failing test names (sorted, joined), read by
+        ///       the existing <see cref="TestRunOutcome"/> parser, so the same test(s) still
+        ///       match and a different one does not;
+        ///   (b) else the first REAL error line: one containing "error" that is not a zero-count
+        ///       summary ("0 Error(s)", "Build succeeded.", "0 failed"), preferring an actual
+        ///       "error CS0103:" / "error MSB3026:" diagnostic over a count line;
+        ///   (c) else the first non-empty line, unchanged.
+        /// Whitespace-collapsed and capped either way. Two iterations with the same signature are
+        /// fighting the same failure, whatever tools they used to get there.
         /// </summary>
-        private static string NormalizeFailureSignature(string raw)
+        internal static string NormalizeFailureSignature(string raw)
         {
             if (string.IsNullOrWhiteSpace(raw)) return null;
+
+            // (a) The failing test names ARE the failure. H-82 / job-37: a brief that mutation-
+            // checked four mutations ran "dotnet build; dotnet test" as ONE shell command, so
+            // every run's output carried a SUCCESSFUL build's "    0 Error(s)" summary ahead of
+            // its test failures. "First line containing 'error'" picked that summary out of all
+            // three runs, three different failing tests looked like one repeated failure, and the
+            // thrash guard's research nudge fired on a correct job (job-37 was nudged once and
+            // completed; the abort at 5 was one more mutation check away).
+            TestRunOutcome run = TestRunOutcome.Parse(raw);
+            if (run != null && !run.Passed && run.FailedTests.Count > 0)
+                return CapSignature(string.Join(", ", run.FailedTests));
+
             string[] lines = raw.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+
+            // (b1) A real diagnostic beats a count line when the output has both.
             string line = null;
             foreach (string l in lines)
             {
-                if (l.IndexOf("error", StringComparison.OrdinalIgnoreCase) >= 0)
+                if (DiagnosticLine.IsMatch(l))
                 {
                     line = l;
                     break;
                 }
             }
+
+            // (b2) ...else the first line that mentions an error and is not a zero count.
+            if (line == null)
+            {
+                foreach (string l in lines)
+                {
+                    if (l.IndexOf("error", StringComparison.OrdinalIgnoreCase) >= 0
+                        && !IsZeroCountSummary(l))
+                    {
+                        line = l;
+                        break;
+                    }
+                }
+            }
+
+            // (c) Unchanged fallback.
             line = line ?? lines[0];
+            return CapSignature(line);
+        }
+
+        /// <summary>True when the line is a zero-count summary rather than a failure: no non-zero
+        /// counter anywhere on it, and a shape that reports zero ("Build succeeded.", "0 Error(s)",
+        /// "Failed: 0"). A line counting something non-zero is never one of these.</summary>
+        private static bool IsZeroCountSummary(string line)
+        {
+            if (NonZeroCount.IsMatch(line)) return false;
+            return ZeroCountSummary.IsMatch(line);
+        }
+
+        /// <summary>Whitespace-collapse, trim and apply the cap — the tail the original
+        /// normaliser ended with, now shared by all three signature rules.</summary>
+        private static string CapSignature(string line)
+        {
             line = Regex.Replace(line.Trim(), @"\s+", " ");
-            return line.Length <= 240 ? line : line.Substring(0, 240);
+            return line.Length <= SignatureCap ? line : line.Substring(0, SignatureCap);
         }
 
         // ── Training-turn capture ─────────────────────────────────────────────────

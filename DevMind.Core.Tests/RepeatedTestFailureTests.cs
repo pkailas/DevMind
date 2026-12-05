@@ -61,6 +61,88 @@ namespace DevMind.Core.Tests
             Assert.Equal(new[] { "Ns.T.B" }, mtp.FailedTests);
         }
 
+        // ── Parse: xUnit v2 through VSTest (job-37's real shape, H-82 follow-up) ──
+        // The identity of a failing test is the fully qualified method name WITHOUT the argument
+        // list, so the same theory failing on a different data row is the same identity and a
+        // different method is not. Durations are never part of it.
+
+        [Fact]
+        public void Parse_XUnitV2_SameLineFailure_NamesTheTestWithoutTheArgumentList()
+        {
+            var run = TestRunOutcome.Parse(
+                "[xUnit.net 00:00:03.10]     Ns.Cls.M(a: 1, b: \"two\") [FAIL]\r\n" +
+                "Failed!  - Failed:     1, Passed:     0, Skipped:     0, Total:     1, Duration: 1 s - X.Tests.dll (net10.0)\r\n");
+
+            Assert.NotNull(run);
+            Assert.False(run!.Passed);
+            Assert.Equal(new[] { "Ns.Cls.M" }, run.FailedTests);
+        }
+
+        [Fact]
+        public void Parse_XUnitV2_WrappedFailure_FailMarkerOnAContinuationLine()
+        {
+            // The console wraps long lines: the argument list is cut mid-way and " [FAIL]" lands
+            // on the next line (job-37 run 1, verbatim shape).
+            var run = TestRunOutcome.Parse(
+                "[xUnit.net 00:00:01.72]     Ns.Pipeline.LocalDbAvailabilityTests.SkipsAreTolerated(localDbAvailable: False, allowNoLocalDb: null, \r\n" +
+                "expected: False) [FAIL]\r\n" +
+                "   Assert.Equal() Failure: Values differ\r\n" +
+                "Failed!  - Failed:     1, Passed:     4, Skipped:     0, Total:     5, Duration: 10 ms - X.Tests.dll (net10.0)\r\n");
+
+            Assert.NotNull(run);
+            Assert.False(run!.Passed);
+            Assert.Equal(new[] { "Ns.Pipeline.LocalDbAvailabilityTests.SkipsAreTolerated" }, run.FailedTests);
+        }
+
+        [Fact]
+        public void Parse_XUnitV2_SameTheoryDifferentRows_IsTheSameIdentity()
+        {
+            string first =
+                "[xUnit.net 00:00:01.72]     Ns.Cls.M(localDbAvailable: False, allowNoLocalDb: null, \r\n" +
+                "expected: False) [FAIL]\r\n" +
+                "Failed!  - Failed:     1, Passed:     4, Skipped:     0, Total:     5, Duration: 10 ms - X.Tests.dll (net10.0)\r\n";
+            string second =
+                "[xUnit.net 00:00:09.99]     Ns.Cls.M(localDbAvailable: True, allowNoLocalDb: true, \r\n" +
+                "expected: True) [FAIL]\r\n" +
+                "Failed!  - Failed:     1, Passed:     4, Skipped:     0, Total:     5, Duration: 33 ms - X.Tests.dll (net10.0)\r\n";
+
+            // Pin the identity as well as the equality: without the xUnit v2 recognition both
+            // sides would be empty and the comparison would pass vacuously.
+            Assert.Equal(new[] { "Ns.Cls.M" }, TestRunOutcome.Parse(first)!.FailedTests);
+            Assert.Equal(TestRunOutcome.Parse(first)!.FailedTests, TestRunOutcome.Parse(second)!.FailedTests);
+        }
+
+        [Fact]
+        public void Parse_XUnitV2_AdapterProgressLines_AreNotFailures()
+        {
+            // The xUnit VSTest adapter prints its own "[xUnit.net ...]" progress lines (banner,
+            // Discovering, Discovered, Starting). They carry the prefix but no "[FAIL]" marker,
+            // so a run that only shows them is still a passing run.
+            var run = TestRunOutcome.Parse(
+                "[xUnit.net 00:00:00.00] xUnit.net VSTest Adapter v2.9.2+deadbeef (64-bit .NET 10.0.0)\r\n" +
+                "[xUnit.net 00:00:00.17]   Discovering: X.Tests.dll\r\n" +
+                "[xUnit.net 00:00:00.21]   Discovered:  X.Tests.dll\r\n" +
+                "[xUnit.net 00:00:00.21]   Starting:    X.Tests.dll\r\n" +
+                "Passed!  - Failed:     0, Passed:     5, Skipped:     0, Total:     5, Duration: 10 ms - X.Tests.dll (net10.0)\r\n");
+
+            Assert.NotNull(run);
+            Assert.True(run!.Passed);
+            Assert.Empty(run.FailedTests);
+        }
+
+        [Fact]
+        public void Parse_VsTestTheory_WithSpacesInArgs_IsNamedWithoutTheArgumentList()
+        {
+            var run = TestRunOutcome.Parse(
+                "  Failed Ns.BuildTests.NoLegacyErrors(line: \"0 Error(s)\") [< 1 ms]\n" +
+                "  Error Message:\n   Assert.True() Failure\n" +
+                "Test Run Failed.\nTotal tests: 1\n");
+
+            Assert.NotNull(run);
+            Assert.False(run!.Passed);
+            Assert.Equal(new[] { "Ns.BuildTests.NoLegacyErrors" }, run.FailedTests);
+        }
+
         [Theory]
         [InlineData("")]
         [InlineData("Probe.cs(14,17): error CS1061: 'Control' does not contain a definition for 'AutoScaleMode'\nBuild FAILED.")]
