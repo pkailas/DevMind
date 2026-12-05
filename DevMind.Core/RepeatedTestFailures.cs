@@ -44,6 +44,7 @@ namespace DevMind
         // between "Failed " and either "(" (theory args) or the duration bracket - so a theory
         // failing on a different data row is still the same failure, and argument lists that
         // contain spaces (  Failed Ns.Cls.M(line: "0 Error(s)") [< 1 ms]) are recognised.
+        // Cross-ref: TestVerification.FailedTestsParse (the verification report's parser) intentionally KEEPS the argument list; this identity drops it.
         private static readonly Regex VsTestFailed = new Regex(
             @"^\s*Failed\s+(?<name>[^\(\s]+?)(?:\([^\r\n]*\)\s*|\s+)\[[^\]\r\n]*\]\s*$",
             RegexOptions.Multiline | RegexOptions.Compiled);
@@ -98,7 +99,11 @@ namespace DevMind
         // " [FAIL]" - so the same theory method failing again matches even when its data row
         // differs, and a different method does not. Durations are never part of the identity.
         private const string XUnitV2Prefix = "[xUnit.net ";
-        private const int XUnitV2WrapLines = 4;   // how far past the prefix line to look for "[FAIL]"
+        // How far past the prefix line to look for "[FAIL]" (H-82b: was 4, which MISSED a
+        // failure whose argument list wraps over more lines - the run still FAILED, so Parse
+        // returned no names and the failure signature fell back to whatever line preceded the
+        // failures, e.g. a build's "Build succeeded.").
+        private const int XUnitV2WrapLines = 20;
 
         private static void AddXUnitV2Failures(string toolOutput, SortedSet<string> failed)
         {
@@ -107,35 +112,122 @@ namespace DevMind
             {
                 string line = lines[i].TrimEnd('\r');
                 if (!line.StartsWith(XUnitV2Prefix, StringComparison.Ordinal)) continue;
-                int close = line.IndexOf(']');
-                if (close < 0) continue;
-                string rest = line.Substring(close + 1);
-
-                bool isFailure = rest.Contains("[FAIL]", StringComparison.Ordinal);
-                if (!isFailure)
-                {
-                    // Wrapped form: "[FAIL]" is on a following line that does not itself start a
-                    // new "[xUnit.net ...]" entry.
-                    int limit = Math.Min(lines.Length, i + 1 + XUnitV2WrapLines);
-                    for (int j = i + 1; j < limit; j++)
-                    {
-                        string next = lines[j].TrimEnd('\r');
-                        if (next.StartsWith(XUnitV2Prefix, StringComparison.Ordinal)) break;
-                        if (next.Contains("[FAIL]", StringComparison.Ordinal)) { isFailure = true; break; }
-                    }
-                }
+                if (line.IndexOf(']') < 0) continue;
+                ReadXUnitV2Entry(lines, i, out string text, out bool isFailure);
                 if (!isFailure) continue;
 
-                // Identity: everything between the prefix and the first "(" or " [FAIL]".
-                int paren = rest.IndexOf('(');
-                int failMarker = rest.IndexOf("[FAIL]", StringComparison.Ordinal);
-                int cut = rest.Length;
-                if (paren >= 0 && (failMarker < 0 || paren < failMarker)) cut = paren;
-                else if (failMarker >= 0) cut = failMarker;
-                string name = rest.Substring(0, cut).Trim();
+                string name = EntryIdentity(text);
                 if (name.Length > 0) failed.Add(name);
             }
         }
+
+        // The entry's text: the prefix line's remainder plus any wrapped continuation lines,
+        // joined as the console split them - a wrap can land INSIDE the method name, before the "("
+        // of the argument list, and the identity must then be the joined full name (H-82b), not the
+        // truncated first line. The scan stops at the next "[xUnit.net ...]" entry (a new failure's
+        // own prefix line), at the run's own "Failed!"/"Passed!" summary line - anything past it
+        // belongs to a later entry or to the record, not to this one - or after XUnitV2WrapLines
+        // lines. "[FAIL]" is what tells a failure apart from the adapter's own progress lines,
+        // which share the prefix but are not failures.
+        private static void ReadXUnitV2Entry(string[] lines, int index, out string text, out bool isFailure)
+        {
+            string line = lines[index].TrimEnd('\r');
+            int close = line.IndexOf(']');
+            text = close < 0 ? string.Empty : line.Substring(close + 1);
+            isFailure = text.Contains("[FAIL]", StringComparison.Ordinal);
+            if (!isFailure)
+            {
+                int limit = Math.Min(lines.Length, index + 1 + XUnitV2WrapLines);
+                for (int j = index + 1; j < limit; j++)
+                {
+                    string next = lines[j].TrimEnd('\r');
+                    if (next.StartsWith(XUnitV2Prefix, StringComparison.Ordinal)) break;
+                    string trimmed = next.TrimStart();
+                    if (trimmed.StartsWith("Failed!", StringComparison.Ordinal) ||
+                        trimmed.StartsWith("Passed!", StringComparison.Ordinal)) break;
+                    text += next.Trim();
+                    if (text.Contains("[FAIL]", StringComparison.Ordinal)) { isFailure = true; break; }
+                }
+            }
+        }
+
+        // Identity: everything between the prefix and the first "(" or " [FAIL]" - the method name
+        // without its argument list, so the same theory failing on another data row is still the
+        // same identity and a different method is not.
+        private static string EntryIdentity(string text)
+        {
+            int paren = text.IndexOf('(');
+            int failMarker = text.IndexOf("[FAIL]", StringComparison.Ordinal);
+            int cut = text.Length;
+            if (paren >= 0 && (failMarker < 0 || paren < failMarker)) cut = paren;
+            else if (failMarker >= 0) cut = failMarker;
+            return text.Substring(0, cut).Trim();
+        }
+
+        // ── H-82b: the two readings above, exposed for LoopDriver's quiet-failed-run fallback ────
+        // A run that FAILED but named no test (a wrap deeper than XUnitV2WrapLines, or a shape this
+        // parser does not know) is signed by its own failure lines instead - see
+        // LoopDriver.QuietFailedRunSignature. That fallback needs to read an "[xUnit.net ...]" or a
+        // "Failed " line the way the parser does, so the reading lives here rather than as a second
+        // copy of this knowledge over in LoopDriver.
+
+        /// <summary>The rule-(a) identity of the xUnit v2 entry starting at <paramref name="index"/>
+        /// of <paramref name="lines"/>: the entry's text (the prefix line's remainder plus its
+        /// wrapped continuation lines, joined exactly as the console split them) cut at the first
+        /// "(" or " [FAIL]" and trimmed, so neither the elapsed-time prefix nor the argument list is
+        /// in it. The EMPTY string when the text is not a single test-name-shaped token - which is
+        /// how the adapter's own lines are refused: its banner ("xUnit.net VSTest Adapter v2.9.2
+        /// (64-bit .NET 10.0.0)") and progress lines ("Discovering: X.Tests.dll", "Starting: ...",
+        /// "Finished: ...") are prose with spaces, where a test name is one token.</summary>
+        internal static string XUnitV2EntryIdentity(string[] lines, int index)
+        {
+            if (lines == null || index < 0 || index >= lines.Length) return string.Empty;
+            string line = lines[index].TrimEnd('\r');
+            if (!line.StartsWith(XUnitV2Prefix, StringComparison.Ordinal)) return string.Empty;
+            if (line.IndexOf(']') < 0) return string.Empty;
+            ReadXUnitV2Entry(lines, index, out string text, out _);
+            string identity = EntryIdentity(text);
+            // A recognised failure is signed by its identity; so is a wrap the look-ahead could not
+            // close, whose prefix line still names the test - the only difference is where the
+            // "[FAIL]" marker landed, and both are the same failure.
+            return IsTestNameShape(identity) ? identity : string.Empty;
+        }
+
+        /// <summary>The classic VSTest failure shape - "Failed Ns.Cls.M [12 ms]", or the same line
+        /// without the duration bracket - as <see cref="VsTestFailed"/> would capture it: the name
+        /// is the first token after "Failed ", stopping at whitespace or "(". The EMPTY string for
+        /// anything else that starts with "Failed ", above all the restore noise this repo's own
+        /// builds print ahead of a test run ("Failed to load prune package data from
+        /// PrunePackageData folder, ..."), whose first token is "to".</summary>
+        internal static string VsTestFailedLineIdentity(string line)
+        {
+            if (line == null) return string.Empty;
+            const string FailedPrefix = "Failed ";
+            string t = line.TrimStart();
+            if (!t.StartsWith(FailedPrefix, StringComparison.Ordinal)) return string.Empty;
+
+            string rest = t.Substring(FailedPrefix.Length);
+            int stop = rest.Length;
+            for (int k = 0; k < rest.Length; k++)
+            {
+                char c = rest[k];
+                if (c == '(' || char.IsWhiteSpace(c)) { stop = k; break; }
+            }
+            string identity = rest.Substring(0, stop);
+            return IsTestNameShape(identity) ? identity : string.Empty;
+        }
+
+        private static readonly char[] IdentitySeparators = { ' ', '\t', '\r', '\n' };
+
+        /// <summary>True when a captured identity is shaped like a test name: ONE token (C#
+        /// identifiers cannot contain spaces) carrying at least one "." between namespace, type and
+        /// method. That is what tells a failure line apart from the adapter's own banner and
+        /// progress lines and from restore prose - all of which are prose with spaces, or a single
+        /// word with no dot ("to").</summary>
+        private static bool IsTestNameShape(string identity)
+            => identity.Length > 0
+               && identity.IndexOf('.') >= 0
+               && identity.IndexOfAny(IdentitySeparators) < 0;
     }
 
     /// <summary>

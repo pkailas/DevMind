@@ -4,6 +4,8 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
@@ -697,21 +699,26 @@ namespace DevMind
         ///   (c) else the first non-empty line, unchanged.
         /// Whitespace-collapsed and capped either way. Two iterations with the same signature are
         /// fighting the same failure, whatever tools they used to get there.
+        ///
+        /// H-82b: a join over the cap is signed as its first 200 characters plus a stable hash of
+        /// the full join and the failure count, so two failing sets cannot collide past the cap;
+        /// and a test run that FAILED but named no test is signed by the run's own failure lines,
+        /// never by the surrounding build's summary noise.
         /// </summary>
         internal static string NormalizeFailureSignature(string raw)
         {
             if (string.IsNullOrWhiteSpace(raw)) return null;
 
-            // (a) The failing test names ARE the failure. H-82 / job-37: a brief that mutation-
-            // checked four mutations ran "dotnet build; dotnet test" as ONE shell command, so
+            // (a) The failing test names ARE the failure. H-82 / job-37: a brief whose three
+            // mutation checks ran "dotnet build; dotnet test" as ONE shell command, so
             // every run's output carried a SUCCESSFUL build's "    0 Error(s)" summary ahead of
             // its test failures. "First line containing 'error'" picked that summary out of all
             // three runs, three different failing tests looked like one repeated failure, and the
             // thrash guard's research nudge fired on a correct job (job-37 was nudged once and
-            // completed; the abort at 5 was one more mutation check away).
+            // completed; the abort at 5 was two more identical failures away).
             TestRunOutcome run = TestRunOutcome.Parse(raw);
             if (run != null && !run.Passed && run.FailedTests.Count > 0)
-                return CapSignature(string.Join(", ", run.FailedTests));
+                return CapTestNames(string.Join(", ", run.FailedTests), run.FailedTests.Count);
 
             string[] lines = raw.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
 
@@ -742,6 +749,17 @@ namespace DevMind
 
             // (c) Unchanged fallback.
             line = line ?? lines[0];
+
+            // H-82b: a test run that FAILED but named no test (a wrap deeper than the parser's
+            // look-ahead, or a shape it does not know) must not be signed by the surrounding
+            // build's summary noise - "Build succeeded.", "0 Error(s)", "Time Elapsed ..." are
+            // the job-37 collision one layer down: two different tests both sign the same
+            // summary. Prefer the run's own "[xUnit.net ...]"/"Failed " lines, else its
+            // failed-summary line with the duration stripped (the duration moves between runs;
+            // the failure does not).
+            if (run != null && !run.Passed && run.FailedTests.Count == 0 && IsSummaryNoise(line))
+                return CapSignature(QuietFailedRunSignature(lines));
+
             return CapSignature(line);
         }
 
@@ -760,6 +778,78 @@ namespace DevMind
         {
             line = Regex.Replace(line.Trim(), @"\s+", " ");
             return line.Length <= SignatureCap ? line : line.Substring(0, SignatureCap);
+        }
+
+        /// <summary>True when the line is build-summary noise rather than a failure: a zero-count
+        /// summary ("Build succeeded.", "    0 Error(s)", "Failed: 0") or a timing line
+        /// ("Time Elapsed 00:00:03.09").</summary>
+        private static bool IsSummaryNoise(string line)
+            => IsZeroCountSummary(line)
+               || line.Contains("Time Elapsed", StringComparison.OrdinalIgnoreCase);
+
+        /// <summary>The failed run's own summary line (H-82b) - the shapes <see cref="TestRunOutcome"/>
+        /// gates a failing run on: the classic "Test Run Failed.", the xUnit/minimal
+        /// "Failed!  - Failed: N, ...", or the MTP "Test run summary: Failed!".</summary>
+        private static readonly Regex FailedRunSummary = new Regex(
+            @"Test Run Failed\.|^\s*Failed!\s+-|Test run summary:\s*Failed!",
+            RegexOptions.Compiled);
+
+        /// <summary>H-82b: the signature for a test run that FAILED but named no test. The first
+        /// xUnit v2 / classic-VSTest failure line (a wrap the parser could not reach, or a shape it
+        /// does not know), signed by rule (a)'s identity, else the run's failed-summary line with
+        /// its duration stripped - the duration moves between runs, the failure does not. A line is
+        /// always found: a failed run matched the failed-summary pattern, which is what made it a
+        /// failed run.</summary>
+        private static string QuietFailedRunSignature(string[] lines)
+        {
+            // Branch 1 - the run's own failure lines, signed by rule (a)'s IDENTITY and not by the
+            // line verbatim (review job-43). The verbatim line carried the elapsed-time prefix
+            // ("[xUnit.net 00:00:01.00]") and the argument fragment the console happened to wrap
+            // onto it, so the SAME deep-wrapped failure signed differently every run and the
+            // thrash guard's ordinal compare never reached three for that shape. The identity is
+            // the test name with the elapsed time, the argument list and the duration all cut
+            // away, read through TestRunOutcome's own entry scan so this branch cannot drift from
+            // the parser. The adapter's banner and progress lines and the restore noise printed
+            // ahead of a test run are NOT failures: TestRunOutcome returns the empty identity for
+            // anything that is not a single test-name-shaped token, so no second list of them is
+            // kept here either.
+            for (int i = 0; i < lines.Length; i++)
+            {
+                string t = lines[i].TrimStart();
+                string identity =
+                    t.StartsWith("[xUnit.net ", StringComparison.Ordinal)
+                        ? TestRunOutcome.XUnitV2EntryIdentity(lines, i)
+                    : t.StartsWith("Failed ", StringComparison.Ordinal)
+                        ? TestRunOutcome.VsTestFailedLineIdentity(lines[i])
+                        : null;
+                if (!string.IsNullOrEmpty(identity)) return identity;
+            }
+            foreach (string l in lines)
+            {
+                if (FailedRunSummary.IsMatch(l))
+                    return Regex.Replace(l, @",\s*Duration:\s*[^,\r\n]*?(?=\s+-|\s*$)", "");
+            }
+            return lines[0];
+        }
+
+        /// <summary>How much of an over-cap failing-name join the signature keeps (H-82b); the
+        /// rest is represented by the hash and the failure count.</summary>
+        private const int TestNamePrefixChars = 200;
+
+        /// <summary>Rule (a)'s tail (H-82b): the sorted join of the failing names, capped. A join
+        /// over <see cref="SignatureCap"/> is signed as its first <see cref="TestNamePrefixChars"/>
+        /// characters plus a short stable hash of the FULL join and the failure count, so two
+        /// different failing sets cannot collide past the cap while the same set still matches run
+        /// after run. The hash is the first 8 hex characters of SHA-256 over the join's UTF-8 bytes
+        /// - deterministic across processes and runs, unlike string.GetHashCode.</summary>
+        private static string CapTestNames(string join, int count)
+        {
+            join = Regex.Replace(join.Trim(), @"\s+", " ");
+            if (join.Length <= SignatureCap) return join;
+            string hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(join)))
+                               .Substring(0, 8).ToLowerInvariant();
+            return join.Substring(0, TestNamePrefixChars) + " … (" + count +
+                   (count == 1 ? " test" : " tests") + ", #" + hash + ")";
         }
 
         // ── Training-turn capture ─────────────────────────────────────────────────

@@ -1712,3 +1712,45 @@ Status values: **open**, **parked** (acknowledged, not scheduled), **fixed** (co
   the field bug); restored, all 10 green. Full DevMind.Core.Tests: 2255 total, 2254 passed, 1 skipped (pre-existing
   live-MCP smoke gate).
 - **Status:** fixed, deployed 1.0.641 (2026-12-05) - commit a532104.
+
+### H-82b - Three residual edges in the H-82 failure signature
+- **First seen:** 2026-12-05 - independent re-review of H-82 (probes in `H:\Temp\devmind\sigprobe\Program.cs`).
+- **Cases:** (1) missed wrap - a "[FAIL]" sitting more than 4 lines past its "[xUnit.net ...]" prefix was not
+  found by the look-ahead: the run still FAILED, so `TestRunOutcome.Parse` returned no names and, with a
+  build summary ahead, the signature fell back to "Build succeeded.", so two different tests collided;
+  (2) cap collision - the 240-char cap hid everything past it, so {A,B} and {A,B,C}, or names differing
+  only past char 240, signed the same; (3) width-dependent identity - a name console-wrapped INSIDE the
+  method name (before the "(" of the argument list) signed as the truncated first line, so the same test
+  signed differently at 80 and 200 columns.
+- **Fix:** the wrap look-ahead now runs to 20 lines and stops at the next "[xUnit.net ...]" entry or a
+  "Failed!"/"Passed!" summary line; continuation lines are joined (trimmed) up to the "(" or "[FAIL]"
+  before the identity is cut, so console width no longer changes it; a join over the cap is signed as its
+  first 200 characters plus a stable hash of the full join and the failure count - "… (2 tests,
+  #fe4fe85e)", the first 8 hex of SHA-256 over the join's UTF-8 bytes, not string.GetHashCode; and a
+  failed run that named no test is signed by the run's own "[xUnit.net ...]"/"Failed " lines, else its
+  "Failed!"/"Test Run Failed." summary with the duration stripped - never by "Build succeeded." /
+  "0 Error(s)" / "Time Elapsed". Job-37 run 1's signature changes accordingly (241-char join: was the
+  240-char truncation, now the hash form); runs 2 and 3 are unchanged.
+- **Tests:** `LoopDriverFailureSignatureTests` - the verbatim three-run test updated for the cap rule (the
+  one test that had asserted the old 240 truncation), plus cap-collision, deep-wrap-with-build-summary,
+  quiet-failed-run, duration-stripped and name-wrap-width tests; `RepeatedTestFailureGuardTests` -
+  deep-wrap, name-wrap-join and summary-stop parser tests. Each fix mutation-checked (revert -> fail ->
+  restore). Full DevMind.Core.Tests: 2263 total, 2262 passed, 1 skipped (the pre-existing live-MCP smoke
+  gate) - baseline 2255/2254/1, +8 new.
+- **Follow-up (independent review job-43):** the quiet-failed-run fallback signed its first
+  "[xUnit.net ...]"/"Failed " line VERBATIM, so the elapsed stamp and the wrapped argument fragment
+  were inside the signature - the same deep-wrapped failure signed differently every run and the
+  guard never reached 3 for that shape - and it could pick lines that are not failures at all (the
+  adapter's banner/progress lines, and "Failed to load prune package data ..." restore noise via
+  StartsWith("Failed ")). Branch 1 now signs rule (a)'s IDENTITY: the entry text cut at the first
+  "(" or " [FAIL]", read through `TestRunOutcome`'s own entry scan (`XUnitV2EntryIdentity`,
+  `VsTestFailedLineIdentity` in RepeatedTestFailures.cs) rather than a second copy of the
+  knowledge, and refused unless it is one test-name-shaped token - so the banner, the progress
+  lines and the restore prose fall through to the duration-stripped summary as before. Deep-wrap
+  signature is now "Ns.Cls.M", stable across elapsed times and theory rows. `LoopDriverFailureSignatureTests`
+  +5 (deep-wrap stability, banner/progress refusal, restore-noise refusal, "Failed "-without-bracket,
+  and the same deep-wrapped failure three runs through the real guard); each mutation-checked
+  (verbatim line -> 5 fail, no name-shape guard -> 1 fail, no "Failed " guard -> 2 fail, restored).
+  Full DevMind.Core.Tests: 2268 total, 2267 passed, 1 skipped - baseline 2263/2262/1, +5 new.
+- **Known limits (review job-45, not fixed):** all need a `[FAIL]` more than 20 lines below its test name, never seen in real output. (6a) a test-only run (no build preamble) signs with the raw entry line, elapsed included, so it changes per run; (6b) the same with the adapter banner first signs different failures with the banner; (6c) a deep wrap followed by `Error Message:` signs different failures with that line; (6d) two deep-wrapped failures in one run sign by whichever comes first. 6a-6c match master; 6d is new. Cure if ever needed: use the identity fallback whenever a failed run yields no names, not only when a summary-noise line was picked.
+- **Status:** fixed, not yet deployed.

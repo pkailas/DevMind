@@ -99,8 +99,9 @@ namespace DevMind.Core.Tests
             "Failed!  - Failed:     1, Passed:     0, Skipped:     0, Total:     1, Duration: 139 ms - Parsely.ScanAgent.Tests.dll (net10.0)\r\n";
 
         /// <summary>The failing method names behind the verbatim outputs, in the order the
-        /// parser's sorted set produces them. Run 1's two names join to 241 characters, so its
-        /// signature is the join truncated to the 240-char cap - asserted explicitly below.</summary>
+        /// parser's sorted set produces them. Run 1's two names join to 241 characters, over the
+        /// 240-char cap, so its signature is the first 200 characters of the join plus a stable
+        /// hash of the full join and the failure count (H-82b) - asserted explicitly below.</summary>
         private const string Run1NameA =
             "Parsely.Api.Tests.Services.LocalDbAvailabilityTests.SkipsAreTolerated_DecidesEveryCombinationOfAvailabilityAndOptOut";
         private const string Run1NameB =
@@ -171,11 +172,14 @@ namespace DevMind.Core.Tests
             Assert.NotEqual(sig1, sig2);   // the specific collision S1 found
 
             // Each signature IS the failing test name(s) - nothing from the build summary.
-            // Run 1's join is 241 chars, so its signature is the join truncated to the 240 cap.
+            // Run 1's join is 241 chars, over the 240 cap, so (H-82b) its signature is the
+            // first 200 characters of the join plus a stable hash of the FULL join and the
+            // failure count - two failing sets can no longer collide past the cap.
             string run1Join = Run1NameA + ", " + Run1NameB;
             Assert.Equal(241, run1Join.Length);
-            Assert.Equal(run1Join.Substring(0, 240), sig1);
-            Assert.Equal(240, sig1.Length);
+            Assert.Equal(CapOf(run1Join, 2), sig1);
+            Assert.True(sig1.Length <= 240, "the capped signature must stay within the 240-char cap");
+            Assert.StartsWith(Run1NameA + ", " + Run1NameB.Substring(0, 200 - Run1NameA.Length - 2), sig1, StringComparison.Ordinal);
             Assert.Equal(Run2NameA + ", " + Run2NameB, sig2);
             Assert.Equal(Run3Name, sig3);
 
@@ -224,6 +228,310 @@ namespace DevMind.Core.Tests
 
             Assert.Equal("Parsely.Tests.BuildTests.NoLegacyErrors",
                 LoopDriver.NormalizeFailureSignature(output));
+        }
+
+        // ── H-82b: the residual edges the H-82 re-review found ─────────────────────────
+
+        /// <summary>H-82b's cap rule, mirrored here so the verbatim fixtures pin the exact
+        /// value: a join over the 240-char cap is signed as its first 200 characters plus
+        /// " … (N tests, #xxxxxxxx)", the first 8 hex characters of SHA-256 over the UTF-8
+        /// bytes of the full join.</summary>
+        private static string CapOf(string join, int count)
+        {
+            byte[] hash = System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(join));
+            return join.Substring(0, 200) + " … (" + count +
+                   (count == 1 ? " test" : " tests") + ", #" +
+                   Convert.ToHexString(hash).Substring(0, 8).ToLowerInvariant() + ")";
+        }
+
+        /// <summary>The xUnit v2 failure shape the cap tests are built from: one
+        /// "[xUnit.net ...] &lt;Name&gt;(&lt;args&gt;) [FAIL]" line per failing test (the
+        /// parser's sorted set decides the join order) plus the run's "Failed!" summary.</summary>
+        private static string XUnitV2Failures(params (string name, string args)[] tests)
+        {
+            var sb = new StringBuilder();
+            foreach (var (name, args) in tests)
+                sb.Append("[xUnit.net 00:00:01.00]     ").Append(name).Append('(').Append(args).Append(") [FAIL]\r\n");
+            sb.Append("Failed!  - Failed:     ").Append(tests.Length)
+              .Append(", Passed:     0, Skipped:     0, Total:     ").Append(tests.Length)
+              .Append(", Duration: 1 ms - X.Tests.dll (net10.0)\r\n");
+            return sb.ToString();
+        }
+
+        // H-82b case 2: the 240-char cap used to hide everything past it. {A,B} and {A,B,C}
+        // signed the same (the third failure fell past the cap), and a name differing only
+        // past char 240 signed the same. The signature is now the first part of the join plus
+        // a stable hash of the FULL join and the failure count, so different sets differ and
+        // the same set still matches.
+        [Fact]
+        public void FailingSetsOverTheCap_Differ_PrefixPlusStableHash()
+        {
+            string a = Run1NameA;    // 116 chars
+            string b = Run1NameB;    // 123 chars; join(A,B) = 241, just over the cap
+            string bPrime = b.Substring(0, b.Length - 1) + "X";   // differs only in its last char
+
+            string sigAB      = LoopDriver.NormalizeFailureSignature(XUnitV2Failures((a, "x: 1"), (b, "x: 1")));
+            string sigABC     = LoopDriver.NormalizeFailureSignature(XUnitV2Failures((a, "x: 1"), (b, "x: 1"), ("Parsely.Third.Tests.Other.Test", "x: 1")));
+            string sigABPrime = LoopDriver.NormalizeFailureSignature(XUnitV2Failures((a, "x: 1"), (bPrime, "x: 1")));
+
+            Assert.NotEqual(sigAB, sigABC);     // a third failure past the cap is seen
+            Assert.NotEqual(sigAB, sigABPrime); // a name differing only past char 240 is seen
+
+            // The same set still matches, run after run - and order-independently.
+            Assert.Equal(sigAB, LoopDriver.NormalizeFailureSignature(XUnitV2Failures((a, "x: 2"), (b, "x: 2"))));
+            Assert.Equal(sigAB, LoopDriver.NormalizeFailureSignature(XUnitV2Failures((b, "x: 1"), (a, "x: 1"))));
+
+            // The shape: the first 200 characters of the join, then the count and the hash.
+            Assert.Equal(CapOf(a + ", " + b, 2), sigAB);
+            Assert.True(sigAB.Length <= 240, "the capped signature must stay within the 240-char cap");
+            Assert.StartsWith(a + ", " + b.Substring(0, 200 - a.Length - 2), sigAB, StringComparison.Ordinal);
+            Assert.Contains("(2 tests, #", sigAB, StringComparison.Ordinal);
+        }
+
+        // H-82b case 1(ii): a test run that FAILED but named no test - a wrap deeper than the
+        // parser's 20-line look-ahead - must not be signed by the surrounding build's summary
+        // noise. That was the job-37 collision one layer down: two different tests both signed
+        // "Build succeeded.".
+        [Fact]
+        public void AFailedRunWithNoNames_IsNeverSignedByTheBuildSummary()
+        {
+            var wrap = new StringBuilder();
+            wrap.Append("[xUnit.net 00:00:01.00]     Ns.Cls.M(a1, a2, a3, a4,\r\n");
+            for (int i = 0; i < 25; i++) wrap.Append("c").Append(i).Append(", c").Append(i).Append(",\r\n");
+            wrap.Append("expected: x) [FAIL]\r\n");
+            wrap.Append("Failed!  - Failed:     1, Passed:     0, Skipped:     0, Total:     1, Duration: 1 ms - X.Tests.dll (net10.0)\r\n");
+            string deepWrap =
+                "\r\n" +
+                "Build succeeded.\r\n" +
+                "    0 Warning(s)\r\n" +
+                "    0 Error(s)\r\n" +
+                "\r\n" +
+                "Time Elapsed 00:00:03.09\r\n" +
+                "\r\n" +
+                wrap.ToString();
+
+            string sig = LoopDriver.NormalizeFailureSignature(deepWrap);
+            Assert.DoesNotContain("Build succeeded", sig, StringComparison.Ordinal);
+            Assert.DoesNotContain("Time Elapsed", sig, StringComparison.Ordinal);
+            Assert.DoesNotContain("0 Error(s)", sig, StringComparison.Ordinal);
+            // H-82b follow-up (review job-43): the signature is rule (a)'s IDENTITY, not the
+            // "[xUnit.net <elapsed>] ..." line verbatim - the elapsed stamp and the wrapped
+            // argument fragment are cut away, so the same failure signs the same every run.
+            Assert.Equal("Ns.Cls.M", sig);
+
+            // A different test, same shape: a different signature.
+            string deepWrapOther = deepWrap.Replace("Ns.Cls.M(a1", "Ns.Other.DifferentTest(a1");
+            Assert.NotEqual(sig, LoopDriver.NormalizeFailureSignature(deepWrapOther));
+        }
+
+        // ...and the quiet shape: a failed run whose output names no test at all (only the
+        // build summary and the run's own summary lines). Signed by the run's failed-summary
+        // line, never by the build's.
+        [Fact]
+        public void AQuietFailedRun_IsSignedByItsFailedSummary_NotTheBuildSummary()
+        {
+            string quiet =
+                "\r\n" +
+                "Build succeeded.\r\n" +
+                "    0 Warning(s)\r\n" +
+                "    0 Error(s)\r\n" +
+                "\r\n" +
+                "Time Elapsed 00:00:03.09\r\n" +
+                "\r\n" +
+                "Test Run Failed.\r\n" +
+                "Total tests: 3\r\n";
+
+            string sig = LoopDriver.NormalizeFailureSignature(quiet);
+            Assert.Equal("Test Run Failed.", sig);
+            Assert.DoesNotContain("Build succeeded", sig, StringComparison.Ordinal);
+        }
+
+        // The xUnit/minimal "Failed!  - Failed: N ..." summary, when it is the only failure
+        // line: the duration moves between runs, so it is stripped - the rest of the summary
+        // (which assembly, how many) stays.
+        [Fact]
+        public void AFailedRunWithNoNames_FallsBackToTheFailedSummary_WithTheDurationStripped()
+        {
+            string failedNoNames =
+                "\r\n" +
+                "Build succeeded.\r\n" +
+                "    0 Warning(s)\r\n" +
+                "    0 Error(s)\r\n" +
+                "\r\n" +
+                "Time Elapsed 00:00:03.09\r\n" +
+                "\r\n" +
+                "Failed!  - Failed:     1, Passed:     4, Skipped:     0, Total:     5, Duration: 10 ms - X.Tests.dll (net10.0)\r\n";
+
+            string sig = LoopDriver.NormalizeFailureSignature(failedNoNames);
+            Assert.Equal("Failed! - Failed: 1, Passed: 4, Skipped: 0, Total: 5 - X.Tests.dll (net10.0)", sig);
+
+            // The duration moves between runs; the signature does not.
+            string otherDuration = failedNoNames.Replace("Duration: 10 ms", "Duration: 33 ms");
+            Assert.Equal(sig, LoopDriver.NormalizeFailureSignature(otherDuration));
+        }
+
+        // ── H-82b follow-up (review job-43): the quiet fallback signs an IDENTITY ─────────────
+        // Branch 1 of QuietFailedRunSignature returned the first "[xUnit.net ...]"/"Failed " line
+        // VERBATIM. Two consequences. (1) The elapsed-time stamp ("[xUnit.net 00:00:01.00]") and
+        // the argument fragment the console happened to wrap onto that line were INSIDE the
+        // signature, so the same deep-wrapped failure signed differently every run and the thrash
+        // guard's ordinal compare (LoopDriver ~292) never reached three for that shape. (2) Lines
+        // that are not failures at all were picked up: the adapter's banner and its progress lines,
+        // and the "Failed to load prune package data ..." restore noise this repo's own builds
+        // print ahead of a test run.
+
+        /// <summary>The adapter's own "[xUnit.net ...]" lines: the banner and the discovery /
+        /// start / finish progress lines. They carry the prefix but are not failures.</summary>
+        private const string AdapterBanner =
+            "[xUnit.net 00:00:00.00] xUnit.net VSTest Adapter v2.9.2 (64-bit .NET 10.0.0)\r\n";
+
+        private const string AdapterProgress =
+            "[xUnit.net 00:00:00.17]   Discovering: X.Tests.dll\r\n" +
+            "[xUnit.net 00:00:00.21]   Discovered:  X.Tests.dll\r\n" +
+            "[xUnit.net 00:00:00.21]   Starting:    X.Tests.dll\r\n";
+
+        /// <summary>A successful build followed by a failure whose argument list wraps over more
+        /// lines than the parser's 20-line look-ahead, so <see cref="TestRunOutcome.Parse"/> names
+        /// no test and the quiet fallback is what signs it. <paramref name="prefixElapsed"/> (the
+        /// "[xUnit.net &lt;elapsed&gt;]" stamp), <paramref name="argsHead"/> (the argument
+        /// fragment on the prefix line) and <paramref name="buildElapsed"/> all move between runs
+        /// of the SAME failure; <paramref name="ahead"/> is non-failure output printed just above
+        /// it (the adapter's banner, progress lines, restore noise).</summary>
+        private static string DeepWrappedQuietFailure(
+            string prefixElapsed, string name, string argsHead,
+            string buildElapsed = "00:00:03.09", string ahead = "")
+        {
+            var sb = new StringBuilder();
+            sb.Append("\r\n");
+            sb.Append("Build succeeded.\r\n");
+            sb.Append("    0 Warning(s)\r\n");
+            sb.Append("    0 Error(s)\r\n");
+            sb.Append("\r\n");
+            sb.Append("Time Elapsed ").Append(buildElapsed).Append("\r\n");
+            sb.Append("\r\n");
+            sb.Append(ahead);
+            sb.Append("[xUnit.net ").Append(prefixElapsed).Append("]     ").Append(name).Append(argsHead).Append("\r\n");
+            for (int i = 0; i < 25; i++) sb.Append("c").Append(i).Append(", c").Append(i).Append(",\r\n");
+            sb.Append("expected: x) [FAIL]\r\n");
+            sb.Append("Failed!  - Failed:     1, Passed:     0, Skipped:     0, Total:     1, Duration: 1 ms - X.Tests.dll (net10.0)\r\n");
+            return sb.ToString();
+        }
+
+        // The same deep-wrapped failure, run twice: a different elapsed stamp, a different theory
+        // row's arguments wrapped onto the prefix line, a different build elapsed time. One
+        // signature - which is what lets the guard count the failure at all.
+        [Fact]
+        public void ADeepWrappedQuietFailure_DifferentElapsedTimeAndTheoryArgs_SameSignature()
+        {
+            string run1 = DeepWrappedQuietFailure("00:00:01.00", "Ns.Cls.M", "(a1, a2, a3, a4,");
+            string run2 = DeepWrappedQuietFailure("00:00:08.42", "Ns.Cls.M", "(b9, b8, b7, b6,", "00:00:09.99");
+
+            string sig = LoopDriver.NormalizeFailureSignature(run1);
+            string other = LoopDriver.NormalizeFailureSignature(run2);
+
+            // Pinned as well as compared: under the verbatim-line rule the two differed (that was
+            // the bug), so an equality assertion alone would not show the cut happening.
+            Assert.Equal("Ns.Cls.M", sig);
+            Assert.Equal(sig, other);
+            Assert.DoesNotContain("xUnit.net", sig, StringComparison.Ordinal);
+            Assert.DoesNotContain("00:00:08.42", other, StringComparison.Ordinal);
+            Assert.DoesNotContain("b9", other, StringComparison.Ordinal);
+            Assert.DoesNotContain("Build succeeded", other, StringComparison.Ordinal);
+        }
+
+        // The adapter's own lines carry the same "[xUnit.net ...]" prefix but are not failures.
+        // Ahead of a deep wrap they USED to be the signature, so two different failures collided
+        // on the banner and the guard saw one repeated failure that was never there.
+        [Fact]
+        public void AQuietFailureBehindTheAdaptersBannerOrProgressLines_SignsTheTest()
+        {
+            string withBanner = LoopDriver.NormalizeFailureSignature(
+                DeepWrappedQuietFailure("00:00:01.00", "Ns.Cls.M", "(a1, a2, a3, a4,", ahead: AdapterBanner));
+            string withBannerOther = LoopDriver.NormalizeFailureSignature(
+                DeepWrappedQuietFailure("00:00:01.00", "Ns.Other.Different", "(a1, a2, a3, a4,", ahead: AdapterBanner));
+
+            Assert.Equal("Ns.Cls.M", withBanner);
+            Assert.Equal("Ns.Other.Different", withBannerOther);
+            Assert.NotEqual(withBanner, withBannerOther);
+            Assert.DoesNotContain("VSTest Adapter", withBanner, StringComparison.Ordinal);
+
+            // The discovery / start progress lines are refused the same way.
+            string withProgress = LoopDriver.NormalizeFailureSignature(
+                DeepWrappedQuietFailure("00:00:01.00", "Ns.Cls.M", "(a1, a2, a3, a4,", ahead: AdapterProgress));
+            Assert.Equal("Ns.Cls.M", withProgress);
+            Assert.DoesNotContain("Discovering", withProgress, StringComparison.Ordinal);
+            Assert.DoesNotContain("Starting", withProgress, StringComparison.Ordinal);
+        }
+
+        // "Failed to load prune package data ..." is restore noise this repo's own builds print;
+        // it starts with "Failed " but is not a failure line, and ahead of a quiet failure it used
+        // to become the signature of every run - the two quiet shapes below collided on it.
+        [Fact]
+        public void ARestoreNoiseLineAheadOfAQuietFailure_IsNotTheSignature()
+        {
+            const string preamble =
+                "\r\nBuild succeeded.\r\n    0 Warning(s)\r\n    0 Error(s)\r\n\r\nTime Elapsed 00:00:03.09\r\n\r\n";
+            const string noise =
+                "Failed to load prune package data from PrunePackageData folder, loading from targeting packs instead\r\n";
+
+            string classic = preamble + noise + "Test Run Failed.\r\nTotal tests: 3\r\n";
+            string minimal = preamble + noise +
+                "Failed!  - Failed:     1, Passed:     0, Skipped:     0, Total:     1, Duration: 1 ms - X.dll (net10.0)\r\n";
+
+            string sigClassic = LoopDriver.NormalizeFailureSignature(classic);
+            string sigMinimal = LoopDriver.NormalizeFailureSignature(minimal);
+
+            Assert.Equal("Test Run Failed.", sigClassic);
+            Assert.Equal("Failed! - Failed: 1, Passed: 0, Skipped: 0, Total: 1 - X.dll (net10.0)", sigMinimal);
+            Assert.DoesNotContain("prune", sigClassic, StringComparison.Ordinal);
+            Assert.DoesNotContain("prune", sigMinimal, StringComparison.Ordinal);
+            Assert.DoesNotContain("Build succeeded", sigClassic, StringComparison.Ordinal);
+            // The two quiet shapes are still told apart - neither signs the noise line.
+            Assert.NotEqual(sigClassic, sigMinimal);
+        }
+
+        // The classic VSTest shape WITHOUT the duration bracket - the one thing VsTestFailed needs
+        // the bracket for - is still recognised here, and the restore noise still is not.
+        [Fact]
+        public void AClassicFailedLineWithoutADurationBracket_IsSignedByTheMethodName()
+        {
+            const string preamble =
+                "\r\nBuild succeeded.\r\n    0 Warning(s)\r\n    0 Error(s)\r\n\r\nTime Elapsed 00:00:03.09\r\n\r\n";
+
+            Assert.Equal("Ns.Cls.M", LoopDriver.NormalizeFailureSignature(
+                preamble + "  Failed Ns.Cls.M\r\nTest Run Failed.\r\nTotal tests: 1\r\n"));
+
+            // An argument list containing spaces is cut at the "(" exactly as VsTestFailed does.
+            Assert.Equal("Ns.BuildTests.NoLegacyErrors", LoopDriver.NormalizeFailureSignature(
+                preamble + "  Failed Ns.BuildTests.NoLegacyErrors(line: \"0 Error(s)\")\r\nTest Run Failed.\r\nTotal tests: 1\r\n"));
+
+            Assert.Equal("Test Run Failed.", LoopDriver.NormalizeFailureSignature(
+                preamble + "  Failed to load prune package data from PrunePackageData folder\r\nTest Run Failed.\r\nTotal tests: 3\r\n"));
+        }
+
+        // H-82b case 3: the console can wrap INSIDE the method name (before the "(" of the
+        // argument list). The identity is now the joined full name, so the same test signs the
+        // same at 80 and 200 columns - and two methods sharing an 80-column prefix no longer
+        // sign the same.
+        [Fact]
+        public void TheSameFailingTest_WrappedInsideTheName_SignsTheSameAtAnyWidth()
+        {
+            string at80 =
+                "[xUnit.net 00:00:01.72]     Parsely.Processing.Tests.Pipeline.LocalDbAvailabilityTests.SkipsAreTolerated_DecidesEveryCombi\r\n" +
+                "nationOfAvailabilityAndOptOut(localDbAvailable: False, allowNoLocalDb: null, expected: False) [FAIL]\r\n" +
+                "Failed!  - Failed:     1, Passed:     4, Skipped:     0, Total:     5, Duration: 10 ms - X.Tests.dll (net10.0)\r\n";
+            string at200 =
+                "[xUnit.net 00:00:01.72]     Parsely.Processing.Tests.Pipeline.LocalDbAvailabilityTests.SkipsAreTolerated_DecidesEveryCombinationOfAvailabilityAndOptOut(localDbAvailable: False, allowNoLocalDb: null, expected: False) [FAIL]\r\n" +
+                "Failed!  - Failed:     1, Passed:     4, Skipped:     0, Total:     5, Duration: 10 ms - X.Tests.dll (net10.0)\r\n";
+            string at80OtherMethod =
+                "[xUnit.net 00:00:01.72]     Parsely.Processing.Tests.Pipeline.LocalDbAvailabilityTests.SkipsAreTolerated_DecidesEveryCombi\r\n" +
+                "nationOfAVeryDifferentThing(localDbAvailable: True, allowNoLocalDb: true, expected: True) [FAIL]\r\n" +
+                "Failed!  - Failed:     1, Passed:     4, Skipped:     0, Total:     5, Duration: 10 ms - X.Tests.dll (net10.0)\r\n";
+
+            string sig80 = LoopDriver.NormalizeFailureSignature(at80);
+            Assert.Equal(Run1NameB, sig80);   // the joined full method name
+            Assert.Equal(sig80, LoopDriver.NormalizeFailureSignature(at200));
+            Assert.NotEqual(sig80, LoopDriver.NormalizeFailureSignature(at80OtherMethod));
         }
 
         // ── (a) a test run with failing tests ───────────────────────────────────────────
@@ -498,6 +806,36 @@ namespace DevMind.Core.Tests
                 last.NextContextualMessage, StringComparison.Ordinal);
             Assert.Contains("Ns.Guard.SameTest", last.NextContextualMessage, StringComparison.Ordinal);
             Assert.DoesNotContain("0 Error(s)", last.NextContextualMessage, StringComparison.Ordinal);
+        }
+
+        // The consequence the review flagged: the same deep-wrapped failure three runs in a row,
+        // each with a different elapsed stamp and a different theory row, has to reach the thrash
+        // guard's threshold. Under the verbatim-line rule the signature moved every run, so the
+        // counter reset to 1 instead of counting up and a job that was genuinely thrashing was
+        // never nudged.
+        [Fact]
+        public async Task TheSameDeepWrappedQuietFailureThreeTimes_Nudges_AndNamesTheTest()
+        {
+            using var env = new Env();
+            LoopIterationResult last = null!;
+
+            string[] elapseds = { "00:00:01.00", "00:00:06.31", "00:00:11.07" };
+            string[] argHeads = { "(a1, a2, a3, a4,", "(b5, b6, b7, b8,", "(d9, d10, d11, d12," };
+
+            for (int i = 0; i < 3; i++)
+            {
+                string cmd = $"dotnet test deep{i}";
+                env.Host.ShellResults[cmd] = (1, DeepWrappedQuietFailure(
+                    elapseds[i], "Ns.Cls.M", argHeads[i], $"00:00:0{3 + i}.09"));
+                last = await env.RunToolTurn(FailingShell(cmd));
+            }
+
+            Assert.Equal(3, env.State.RepeatedFailureCount);
+            Assert.True(env.State.ResearchNudgeIssued, "the thrash nudge should have fired at 3");
+            Assert.Equal("Ns.Cls.M", env.State.LastFailureSignature);
+            Assert.Contains("STOP. The SAME failure has now occurred 3 times in a row:",
+                last.NextContextualMessage, StringComparison.Ordinal);
+            Assert.Contains("Ns.Cls.M", last.NextContextualMessage, StringComparison.Ordinal);
         }
     }
 }

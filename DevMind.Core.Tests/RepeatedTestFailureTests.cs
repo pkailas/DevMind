@@ -94,6 +94,65 @@ namespace DevMind.Core.Tests
             Assert.Equal(new[] { "Ns.Pipeline.LocalDbAvailabilityTests.SkipsAreTolerated" }, run.FailedTests);
         }
 
+        // ── H-82b: the wrap-scan edges the re-review found ──
+
+        [Fact]
+        public void Parse_XUnitV2_FailMarkerFiveLinesPastThePrefix_IsStillFound()
+        {
+            // H-82b: the look-ahead used to stop after 4 lines, so a failure whose argument
+            // list wraps over more lines was MISSED - the run still FAILED (the summary line
+            // is there), so Parse returned no names and the failure-signature rule fell back
+            // to whatever line preceded the failures, e.g. a build's "Build succeeded.".
+            var run = TestRunOutcome.Parse(
+                "[xUnit.net 00:00:01.00]     Ns.Cls.M(a1, a2, a3, a4,\r\n" +
+                "c1, c2,\r\n" +
+                "c3, c4,\r\n" +
+                "c5, c6,\r\n" +
+                "c7, c8, \r\n" +
+                "expected: x) [FAIL]\r\n" +
+                "Failed!  - Failed:     1, Passed:     0, Skipped:     0, Total:     1, Duration: 1 ms - X.Tests.dll (net10.0)\r\n");
+
+            Assert.NotNull(run);
+            Assert.False(run!.Passed);
+            Assert.Equal(new[] { "Ns.Cls.M" }, run.FailedTests);
+        }
+
+        [Fact]
+        public void Parse_XUnitV2_NameWrappedInsideTheMethodName_IsTheJoinedFullMethod()
+        {
+            // H-82b: the console can wrap INSIDE the method name, before the "(" of the
+            // argument list. The identity is the full method name joined from the
+            // continuation lines, so the same test signs the same at any console width.
+            var run = TestRunOutcome.Parse(
+                "[xUnit.net 00:00:01.72]     Parsely.Processing.Tests.Pipeline.LocalDbAvailabilityTests.SkipsAreTolerated_DecidesEveryCombi\r\n" +
+                "nationOfAvailabilityAndOptOut(localDbAvailable: False, allowNoLocalDb: null, expected: False) [FAIL]\r\n" +
+                "Failed!  - Failed:     1, Passed:     4, Skipped:     0, Total:     5, Duration: 10 ms - X.Tests.dll (net10.0)\r\n");
+
+            Assert.NotNull(run);
+            Assert.False(run!.Passed);
+            Assert.Equal(
+                new[] { "Parsely.Processing.Tests.Pipeline.LocalDbAvailabilityTests.SkipsAreTolerated_DecidesEveryCombinationOfAvailabilityAndOptOut" },
+                run.FailedTests);
+        }
+
+        [Fact]
+        public void Parse_XUnitV2_WrapScan_StopsAtTheFailedSummaryLine()
+        {
+            // H-82b: the look-ahead stops at the run's own "Failed!"/"Passed!" summary line -
+            // anything past it belongs to a later entry or to the record, not to this one. The
+            // old 4-line window reached past the summary and attached the quoted "[FAIL]" to
+            // the adapter's progress line above it.
+            var run = TestRunOutcome.Parse(
+                "[xUnit.net 00:00:00.00] xUnit.net VSTest Adapter v2.9.2 (64-bit .NET 10.0.0)\r\n" +
+                "noise line\r\n" +
+                "Failed!  - Failed:     1, Passed:     0, Skipped:     0, Total:     1, Duration: 1 ms - X.Tests.dll (net10.0)\r\n" +
+                "expected: x) [FAIL]\r\n");
+
+            Assert.NotNull(run);
+            Assert.False(run!.Passed);      // the summary line makes it a failed run ...
+            Assert.Empty(run.FailedTests);  // ... but no identity is attached past it
+        }
+
         [Fact]
         public void Parse_XUnitV2_SameTheoryDifferentRows_IsTheSameIdentity()
         {
