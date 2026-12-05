@@ -1,34 +1,28 @@
-// File: ScratchpadCompactionSafetyTests.cs  v2.0
+// File: ScratchpadCompactionSafetyTests.cs  v3.0
 // Copyright (c) iOnline Consulting LLC. All rights reserved.
 //
-// Three history passes can reach a message between sends, and each is a way for the
-// scratchpad to go wrong:
+// Several history passes can reach a message between sends, and each is a way for the
+// scratchpad to go missing:
 //
-//   * MicroCompactToolResultsAsync CLEARS history outright and rebuilds it from the system
-//     message plus one synthetic user turn — it would delete a live scratchpad.
-//   * TrimOldestTurns forms removal groups over everything except the final message — with
-//     the scratchpad second-to-last, it is inside that range.
-//   * EvictStaleContext drops by turn age — a scratchpad left in place across turns would
-//     eventually age out, or worse, linger as a stale copy.
+//   * MicroCompactToolResultsAsync rewrites old messages in place, and brainwash CLEARS
+//     history outright and rebuilds it from the system message plus one synthetic user turn.
+//   * TrimOldestTurns forms removal groups over everything except the final message.
+//   * EvictStaleContext drops by turn age — an unchanged scratchpad's only copy ages out.
 //
-// Rather than exempt the message from all three (three exemptions that must each stay
-// correct as those passes change), the scratchpad is removed before any pass runs and
-// rebuilt immediately before the request is serialized. None of the passes ever sees one.
-// That makes the safety property an ORDERING, so the ordering is what is pinned here —
-// behaviourally where a test can drive it, and structurally where it cannot.
+// v3.0 (H-83): the scratchpad is append-only. Until v2.0 it was removed before every pass
+// and re-inserted second-to-last just before the request was serialized, so no pass ever
+// saw one — but on an engine that can only extend what it holds, that move made every
+// scratchpad update a full prompt re-read. Copies now stay in history once sent, and the
+// passes DO see them. The safety property became: whatever the passes dropped, the request
+// that follows them carries the current scratchpad, because AppendScratchpadCopyIfNeeded
+// runs after the last pass and before every serialization, and appends a copy whenever the
+// latest one in history is missing or stale. Nothing may remove a copy outside a pass that
+// already rebuilds the prefix.
 //
-// The structural half was rewritten when the send stopped being linear. Context-overflow
-// recovery compacts and re-serializes a SECOND time inside one send, so "exactly one call
-// site each, in ascending line order" — the old encoding — now describes a file layout
-// rather than the property. Worse, it would have forbidden the very call that keeps the
-// property true on the new path: the recovery must remove the scratchpad again before it
-// force-compacts, because by then one has already been inserted for the first attempt.
-//
-// So the guard now walks the call sites in file order as a state machine: a removal clears
-// the flag, an insertion sets it, every compaction pass must run with it clear, and every
-// request serialization must run with it set. That is the property itself, it holds for any
-// number of attempts, and it still fails if a pass is ever moved to the wrong side.
+// That ordering is pinned structurally (a state machine over the call sites, which holds
+// for any number of overflow-recovery attempts) and behaviourally where a test can drive it.
 
+using Newtonsoft.Json.Linq;
 using Xunit;
 
 namespace DevMind.Core.Tests
@@ -50,10 +44,10 @@ namespace DevMind.Core.Tests
             return dir;
         }
 
-        private enum Site { Remove, Insert, Pass, Serialize }
+        private enum Site { Append, Pass, Serialize }
 
         /// <summary>
-        /// Classifies a line of LlmClient.cs as one of the four events this ordering is made
+        /// Classifies a line of LlmClient.cs as one of the three events this ordering is made
         /// of, or null. Comments and method declarations are not call sites: the declarations
         /// are excluded by requiring the call's own punctuation rather than by matching
         /// signatures, and the expression-bodied overload forward is excluded explicitly —
@@ -66,13 +60,13 @@ namespace DevMind.Core.Tests
 
             if (line.Contains("=> MicroCompactToolResultsAsync(", StringComparison.Ordinal)) return null;
 
-            if (line.Contains("RemoveScratchpadMessage();", StringComparison.Ordinal)) return Site.Remove;
-            if (line.Contains("InsertScratchpadMessage();", StringComparison.Ordinal)) return Site.Insert;
+            if (line.Contains("AppendScratchpadCopyIfNeeded();", StringComparison.Ordinal)) return Site.Append;
 
             if (line.Contains("EvictStaleContext();", StringComparison.Ordinal)) return Site.Pass;
             if (line.Contains("TrimOldestTurns(", StringComparison.Ordinal)) return Site.Pass;
             if (line.Contains("await MicroCompactToolResultsAsync()", StringComparison.Ordinal)) return Site.Pass;
             if (line.Contains("MicroCompactToolResultsAsync(force:", StringComparison.Ordinal)) return Site.Pass;
+            if (line.Contains("await BrainwashContextAsync(", StringComparison.Ordinal)) return Site.Pass;
 
             if (line.Contains("BuildRequestJson(modelName,", StringComparison.Ordinal)) return Site.Serialize;
 
@@ -80,7 +74,7 @@ namespace DevMind.Core.Tests
         }
 
         [Fact]
-        public void NoCompactionPassEverRunsWithAScratchpadInHistory_AndEverySendSerializesWithOne()
+        public void EverySerializationFollowsTheLastPassAndAScratchpadAppend_AndNothingRemovesACopy()
         {
             string path = Path.Combine(RepoRoot(), "DevMind.Core", "LlmClient.cs");
             Assert.True(File.Exists(path), $"source not found: {path} — RepoRoot() resolved wrong, the guard is vacuous.");
@@ -96,44 +90,45 @@ namespace DevMind.Core.Tests
 
             // If the needles stop matching, every assertion below passes vacuously.
             int passes = sites.Count(s => s.Kind == Site.Pass);
-            Assert.True(passes >= 4, $"found only {passes} compaction call sites — the guard has lost track of them");
-            Assert.Contains(sites, s => s.Kind == Site.Remove);
-            Assert.Contains(sites, s => s.Kind == Site.Insert);
+            Assert.True(passes >= 5, $"found only {passes} compaction call sites — the guard has lost track of them");
+            Assert.Contains(sites, s => s.Kind == Site.Append);
             Assert.Contains(sites, s => s.Kind == Site.Serialize);
 
-            // The send begins with no scratchpad in history: it is removed at the top, before
-            // anything reads or rewrites the conversation.
-            Assert.Equal(Site.Remove, sites[0].Kind);
-
-            bool scratchpadPresent = false;
+            // A pass may drop the latest copy; the request after it must carry one again.
+            bool appendedSinceLastPass = false;
             foreach (var (line, kind) in sites)
             {
                 switch (kind)
                 {
-                    case Site.Remove:
-                        scratchpadPresent = false;
-                        break;
-
-                    case Site.Insert:
-                        scratchpadPresent = true;
-                        break;
-
                     case Site.Pass:
-                        Assert.False(scratchpadPresent,
-                            $"the compaction pass at line {line} runs while a scratchpad is in history — " +
-                            "it can delete the live one or carry a stale one forward. Remove it first.");
+                        appendedSinceLastPass = false;
                         break;
-
+                    case Site.Append:
+                        appendedSinceLastPass = true;
+                        break;
                     case Site.Serialize:
-                        Assert.True(scratchpadPresent,
-                            $"the request serialized at line {line} was built with no scratchpad inserted — " +
-                            "the model loses its cross-turn state for this turn.");
+                        Assert.True(appendedSinceLastPass,
+                            $"the request serialized at line {line} is not preceded by AppendScratchpadCopyIfNeeded " +
+                            "after the last compaction pass — a pass that dropped the latest copy leaves the model " +
+                            "without its scratchpad for this request.");
                         break;
                 }
             }
+
+            // Append-only: no code path deletes or relocates a scratchpad copy. (Compaction
+            // passes drop messages generically; they are the rebuilds the invariant allows.)
+            for (int i = 0; i < lines.Length; i++)
+            {
+                string l = lines[i];
+                if (l.TrimStart().StartsWith("//", StringComparison.Ordinal)) continue;
+                Assert.False(l.Contains("RemoveScratchpadMessage", StringComparison.Ordinal),
+                    $"line {i + 1} brings back the per-send scratchpad removal — the move H-83 removed.");
+                Assert.False(l.Contains("IsScratchpad", StringComparison.Ordinal) && l.Contains("Remove", StringComparison.Ordinal),
+                    $"line {i + 1} removes scratchpad copies — anything sent once must stay where it was.");
+            }
         }
 
-        // ── Behavioural: it survives turns of aggressive eviction, and stays current ──
+        // ── Behavioural ─────────────────────────────────────────────────────────
 
         /// <summary>Aggressive eviction with a drop age of 5 turns, so messages really do age out.</summary>
         private sealed class EvictingOptions : ILlmOptions
@@ -159,53 +154,124 @@ namespace DevMind.Core.Tests
             public int AgenticContextLimitPercent => 0;
         }
 
-        [Fact]
-        public async Task AcrossEnoughTurnsToEvict_TheScratchpadIsStillPresentAndCurrent()
+        private static LlmClient NewClient(FakeSseServer server, ILlmOptions options)
         {
-            using var server = new FakeSseServer();
-            var client = new LlmClient(new EvictingOptions());
-
+            var client = new LlmClient(options);
             string? prior = Environment.GetEnvironmentVariable("DEVMIND_SERVER_TYPE");
             Environment.SetEnvironmentVariable("DEVMIND_SERVER_TYPE", "llama");
             try { client.Configure(server.BaseUrl, apiKey: null!); }
             finally { Environment.SetEnvironmentVariable("DEVMIND_SERVER_TYPE", prior); }
+            return client;
+        }
 
-            // Well past the aggressive drop age of 5 turns.
-            const int turns = 12;
-            for (int t = 0; t < turns; t++)
-            {
-                var done = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-                client.IncrementTurn();
-                await client.SendMessageAsync(
-                    $"turn {t}",
-                    onToken: _ => { },
-                    onComplete: () => done.TrySetResult(true),
-                    onError: ex => done.TrySetException(ex),
-                    combinedSystemPrompt: "You are a test assistant.",
-                    taskScratchpad: $"state after turn {t}");
+        private static async Task SendAsync(LlmClient client, string userMessage, string scratchpad, bool incrementTurn = true)
+        {
+            var done = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            if (incrementTurn) client.IncrementTurn();
+            await client.SendMessageAsync(
+                userMessage,
+                onToken: _ => { },
+                onComplete: () => done.TrySetResult(true),
+                onError: ex => done.TrySetException(ex),
+                combinedSystemPrompt: "You are a test assistant.",
+                taskScratchpad: scratchpad);
 
-                Assert.True(await Task.WhenAny(done.Task, Task.Delay(15000)) == done.Task, "send timed out");
-                await done.Task;
-            }
+            Assert.True(await Task.WhenAny(done.Task, Task.Delay(30000)) == done.Task, "send timed out");
+            await done.Task;
+        }
 
-            var messages = (Newtonsoft.Json.Linq.JArray)Newtonsoft.Json.Linq.JObject
-                .Parse(server.RequestBodies[^1])["messages"]!;
+        private static JArray MessagesOf(FakeSseServer server, int i)
+            => (JArray)JObject.Parse(server.RequestBodies[i])["messages"]!;
 
-            int found = 0;
-            string current = "";
+        private static List<string> CopiesIn(JArray messages)
+        {
+            var copies = new List<string>();
             foreach (var m in messages)
             {
                 string content = (string?)m["content"] ?? "";
-                if (content.Contains("--- CURRENT SCRATCHPAD ---", StringComparison.Ordinal))
-                {
-                    found++;
-                    current = content;
-                }
+                if (content.StartsWith("--- CURRENT SCRATCHPAD", StringComparison.Ordinal))
+                    copies.Add(content);
+            }
+            return copies;
+        }
+
+        // Every update changes the content, so each request appends a copy; eviction drops
+        // the old ones. The latest copy in every request must be the current content.
+        [Fact]
+        public async Task AcrossEnoughTurnsToEvict_TheLatestCopyIsAlwaysPresentAndCurrent()
+        {
+            using var server = new FakeSseServer();
+            var client = NewClient(server, new EvictingOptions());
+
+            const int turns = 12; // well past the aggressive drop age of 5 turns
+            for (int t = 0; t < turns; t++)
+                await SendAsync(client, $"turn {t}", $"state after turn {t}");
+
+            Assert.True(client.EvictedMessageCountForTest > 0, "nothing was evicted — the test is vacuous");
+
+            for (int t = 0; t < turns; t++)
+            {
+                var copies = CopiesIn(MessagesOf(server, t));
+                Assert.NotEmpty(copies);
+                Assert.Contains($"state after turn {t}", copies[^1], StringComparison.Ordinal);
+            }
+            // Old copies were trimmed by eviction, not kept forever.
+            Assert.DoesNotContain(CopiesIn(MessagesOf(server, turns - 1)),
+                c => c.Contains("state after turn 0", StringComparison.Ordinal));
+        }
+
+        // H-83 (d): an UNCHANGED scratchpad has a single copy, which ages out like any other
+        // message. When eviction drops it, the next request must carry it again.
+        [Fact]
+        public async Task WhenEvictionDropsTheOnlyCopy_ItIsAppendedAgain()
+        {
+            using var server = new FakeSseServer();
+            var client = NewClient(server, new EvictingOptions());
+
+            const int turns = 12;
+            for (int t = 0; t < turns; t++)
+                await SendAsync(client, $"turn {t}", "goal: survive eviction");
+
+            Assert.True(client.EvictedMessageCountForTest > 0, "nothing was evicted — the test is vacuous");
+
+            for (int t = 0; t < turns; t++)
+            {
+                var copies = CopiesIn(MessagesOf(server, t));
+                Assert.True(copies.Count >= 1, $"request {t} reached the server without the scratchpad");
+                Assert.Contains("goal: survive eviction", copies[^1], StringComparison.Ordinal);
             }
 
-            Assert.Equal(1, found);                                     // not deleted, not duplicated
-            Assert.Contains($"state after turn {turns - 1}", current, StringComparison.Ordinal);
-            Assert.DoesNotContain("state after turn 0", current, StringComparison.Ordinal);  // not stale
+            // The first copy went out with the first request, right after "turn 0" and with
+            // the same turn number, so it ages out together with it. The last request no
+            // longer has "turn 0" — so the copy it carries is one appended again later.
+            var first = MessagesOf(server, 0);
+            Assert.Equal("turn 0", (string?)first[1]["content"]);
+            Assert.Single(CopiesIn(first));
+            var last = MessagesOf(server, turns - 1);
+            Assert.DoesNotContain(last, m => (string?)m["content"] == "turn 0");
+            Assert.Single(CopiesIn(last));
+        }
+
+        // H-83 (d): the overflow recovery compacts INSIDE a send and serializes twice. The
+        // retry must carry the scratchpad exactly once — not lose it, not duplicate it.
+        [Fact]
+        public async Task TheOverflowRetry_CarriesTheScratchpadExactlyOnce()
+        {
+            using var server = new FakeSseServer { MaxChatPosts = 4 };
+            server.StatusQueue.Add((400, FakeSseServer.BuildOverflowBody(450_011, 262_144)));
+            var client = NewClient(server, new FakeLlmOptions());
+            for (int i = 0; i < 6; i++)
+                client.AddToolResultMessage($"call_{i}", $"tool result {i} " + new string((char)('a' + i), 20_000));
+
+            await SendAsync(client, "the user turn", "goal: survive the retry");
+
+            Assert.Equal(2, server.RequestBodies.Count);
+            for (int r = 0; r < 2; r++)
+            {
+                var copies = CopiesIn(MessagesOf(server, r));
+                Assert.Single(copies);
+                Assert.Contains("goal: survive the retry", copies[0], StringComparison.Ordinal);
+            }
         }
     }
 }

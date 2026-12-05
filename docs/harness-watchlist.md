@@ -1754,3 +1754,62 @@ Status values: **open**, **parked** (acknowledged, not scheduled), **fixed** (co
   Full DevMind.Core.Tests: 2268 total, 2267 passed, 1 skipped - baseline 2263/2262/1, +5 new.
 - **Known limits (review job-45, not fixed):** all need a `[FAIL]` more than 20 lines below its test name, never seen in real output. (6a) a test-only run (no build preamble) signs with the raw entry line, elapsed included, so it changes per run; (6b) the same with the adapter banner first signs different failures with the banner; (6c) a deep wrap followed by `Error Message:` signs different failures with that line; (6d) two deep-wrapped failures in one run sign by whichever comes first. 6a-6c match master; 6d is new. Cure if ever needed: use the identity fallback whenever a failed run yields no names, not only when a summary-noise line was picked.
 - **Status:** fixed, not yet deployed.
+
+### H-83 - Every scratchpad update made Strata's Qwen4 engine re-read the whole prompt
+- **First seen:** 2026-12-05 - jobs 35-38 (Parsely / DevMind) on Strata's Qwen4 engine (strata-q4-lite,
+  qwen4-35b-a3b-ultra). `G:\Strata\terminal\strata-qwen4-35b-a3b-ultra.log` shows "qwen4 reuse: 0 of N prompt tokens
+  resumed ... they part at token T ..., in a user turn" right after each scratchpad update: 09:48:32 (137,589 tokens,
+  job 35), 10:09:50 (120,191, job 36), 10:32:01 and 10:36:00 (124,295 / 126,006, job 37 mid-job and at the end),
+  10:59:37 (104,789, job 38). The training traces `G:\DevMind_Tracing\training_job-<N>_20261205.jsonl` show a
+  `scratchpad` tool call on the request before each of those lines (job 35 iter 96, 36 iter 46, 37 iters 18/43/49,
+  38 iter 75).
+- **Symptom:** a full re-read of 100K-140K tokens (minutes of prefill) after every scratchpad update, mid-job and at
+  the end. Requests where the scratchpad did not change resumed almost the whole prompt.
+- **Cause:** `LlmClient.SendMessageAsync` removed the scratchpad message at the top of every send
+  (`RemoveScratchpadMessage`, DevMind.Core\LlmClient.cs ~1270 and ~2255 before the fix) and
+  `PostWithOverflowRecoveryAsync` re-inserted it second-to-last just before serializing (`InsertScratchpadMessage`,
+  ~2140 / ~2275). Its comment called that deliberate, so a change "invalidates only the tail of the KV cache". That
+  holds on engines that can rewind (llama.cpp, Swift on Strata). The Qwen4 engine can only CONTINUE a prompt that
+  extends exactly what it holds: the copy it held sat where the next prompt now had a different message, so the two
+  parted inside the old scratchpad's user turn. A server-side patch keeps an UNCHANGED scratchpad where the engine
+  first saw it, which is why only updates cost a re-read.
+- **Fix:** the scratchpad is append-only, for every backend. `AppendScratchpadCopyIfNeeded` (replaces Remove/Insert)
+  runs after every compaction pass, immediately before each serialization, and appends a copy only when (1) the
+  current scratchpad differs from the latest copy in history, or no copy is left (a compaction, eviction or
+  `ClearHistory(preserveScratchpad: true)` dropped it) - an update copy, "--- CURRENT SCRATCHPAD ---"; or (2) it is
+  unchanged but at least `ScratchpadReminderTokens` = 32,000 estimated tokens of history were appended after the
+  latest copy - a reminder copy, "--- CURRENT SCRATCHPAD (reminder: unchanged since your last update) ---". Empty
+  appends nothing. The copy goes immediately before the request's own user message (appended in the same send, so it
+  is among the NEW messages; the real user message keeps the final position), or after it on a first send so the task
+  prompt stays the first user message compaction pins. Nothing removes or moves a copy any more; it stays in history
+  like any other message and is trimmed only by a pass that already rebuilds the prefix. Stateless: it looks for the
+  latest copy (`ChatMessage.IsScratchpad`, new `ScratchpadContent`) instead of remembering what it sent, so no pass
+  needs an exemption, and it is idempotent within one send (the overflow retry calls it twice). The scratchpad tool's
+  result text ("[Scratchpad updated]"), its description, the system-prompt discipline text and the training-trace
+  capture (type only, no content) are unchanged; the harness note (H-71) keeps its one-shot second-to-last placement.
+- **Reminder numbers:** jobs 35-38 updated the scratchpad 1-3 times each, with gaps of 30-95 iterations and
+  50K-165K tokens; history grew ~4-10K tokens per iteration while reading and ~1-2K later. 32K gives a reminder every
+  ~4-8 early or ~16-30 late iterations (2-5 in the longest gap); the observed scratchpads (350-3,800 chars,
+  ~100-950 tokens) then add at most ~3% to the prompt, and each reminder, being an append, costs only its own tokens.
+- **Trade-offs:** the latest scratchpad is no longer forced second-to-last on every request - mitigated by the
+  reminder; old copies stay in history (a few hundred tokens each) until compaction or eviction trims them; a cleared
+  scratchpad adds nothing, so the last non-empty copy stays visible in history.
+- **Tests:** `ScratchpadMessageTests` v2.0 (12) - a mid-job update and an update in the same response as task_done:
+  each request is the previous one byte-for-byte plus new messages at the end, the copy among them; unchanged adds
+  nothing; the reminder appears only past the threshold, second-to-last, and is still there on the next request;
+  clearing / empty add nothing; first-send placement; reset re-append; marker guard kept.
+  `ScratchpadCompactionSafetyTests` v3.0 (4) - structural guard rewritten (every serialization follows the last pass
+  and an append; no code removes a copy), latest copy current under aggressive eviction, an evicted only-copy is
+  appended again, the overflow retry carries exactly one copy. Mutation-checked: restoring the old remove/re-insert
+  fails 8 of 16; no reminder fails 1; a stateful "last sent" check instead of scanning history fails 2; no empty
+  guard fails 3; restored, all green.
+- **Live check (branch build, not deployed):** job-47 (2026-12-05 14:21-14:26), run by a second
+  `DevMind.McpServer.exe` from `DevMind.McpServer\bin\Debug` over stdio against the live Strata server, t1 brief
+  (`DevMindTestBed\qwen4-eval-kit\t1.txt`) plus one line asking it to keep its scratchpad, reasoning_effort xhigh,
+  in a throwaway Parsely worktree at 776103c0; 20 iterations, done, build verified. Scratchpad updated in iteration 1
+  (972 chars) and again in iteration 18 (930 chars, with task_done). Every request after the first resumed:
+  iteration 2 "17072 of 18343", iteration 19 (the one after the second update - the case that used to read 0)
+  "70596 of 73459", iteration 20 "74608 of 74905". Whether a reminder fired is not visible in the logs (no request
+  dump); the requests where one would fall (~55-60K tokens) all resumed. job-46 (plain t1 brief) never used the
+  scratchpad, so it proves nothing about H-83.
+- **Status:** fixed, not yet deployed.

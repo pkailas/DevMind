@@ -157,6 +157,18 @@ namespace DevMind
 
         private string _taskScratchpad = "";
         private const int ScratchpadMaxTokens = 200;
+
+        /// <summary>
+        /// H-83: estimated tokens of history appended after the latest scratchpad copy before an
+        /// UNCHANGED scratchpad is re-appended as a reminder, so it is never buried far back in a
+        /// long job. Sized from the 5 Dec Strata jobs 35-38: the model updated its scratchpad
+        /// only 1-3 times per job, with gaps of 30-95 iterations and 50K-165K tokens; history grew
+        /// ~4-10K tokens per iteration while reading and ~1-2K later. 32K gives a reminder every
+        /// ~4-8 early or ~16-30 late iterations, i.e. 2-5 in the longest gap, and a scratchpad
+        /// of the observed 350-3,800 chars (~100-950 tokens) then adds at most ~3% to the prompt.
+        /// Every reminder is a pure append, so on a prefix-only cache it costs only its own tokens.
+        /// </summary>
+        internal const int ScratchpadReminderTokens = 32_000;
         // H-71: a one-shot harness note for the next request only (SetNextRequestNote).
         private string _pendingHarnessNote;
 
@@ -1262,12 +1274,12 @@ namespace DevMind
             _historyMutatedThisSend = _historyMutatedBetweenSends;
             _historyMutatedBetweenSends = false;
 
-            // The scratchpad travels as its own message, not inside the system prompt. Drop
-            // last send's copy before anything reads history, and rebuild it just before the
-            // request is built: exactly one exists at send time, and it is never the stale one.
+            // The scratchpad travels as its own message, not inside the system prompt. H-83: a
+            // copy is APPENDED when it changes (or as a periodic reminder) just before the
+            // request is built, and stays in history like any other message — nothing already
+            // sent is moved or removed. See AppendScratchpadCopyIfNeeded.
             // null means "no scratchpad plumbed on this path" (a private side-conversation
             // client) and leaves the stored value alone; "" clears it.
-            RemoveScratchpadMessage();
             if (taskScratchpad != null)
                 _taskScratchpad = taskScratchpad.Trim();
 
@@ -2135,9 +2147,9 @@ namespace DevMind
             for (int attempt = 0; ; attempt++)
             {
                 // After every compaction/eviction pass, and immediately before the request is
-                // serialized — see RemoveScratchpadMessage for why this ordering is the safety
-                // argument rather than a convenience.
-                InsertScratchpadMessage();
+                // serialized: whatever those passes dropped, the request carries the current
+                // scratchpad (AppendScratchpadCopyIfNeeded).
+                AppendScratchpadCopyIfNeeded();
 
                 // The H-71 note is on the wire for this request and nowhere else: inserted
                 // beside the scratchpad, and out of history again as soon as the payload is
@@ -2191,12 +2203,11 @@ namespace DevMind
                 onToken($"\n[CONTEXT] Server rejected the request: {info.PromptTokens:N0} tokens " +
                         $"against {info.ContextSize:N0}. Forcing compaction and retrying once.\n");
 
-                // Compaction must not see a scratchpad message: MicroCompact clears history
-                // and rebuilds it, so a live scratchpad could be dropped, and
-                // InsertScratchpadMessage is not idempotent, so the next insert would leave a
-                // second copy behind. Removing it here restores exactly the invariant the top
-                // of the send establishes, which is what makes compacting mid-send safe.
-                RemoveScratchpadMessage();
+                // The scratchpad copy stays in history through this forced compaction: the
+                // next attempt's AppendScratchpadCopyIfNeeded re-appends it if the compaction
+                // dropped it, and adds nothing if it survived (H-83).
+
+
 
                 // How far over the ceiling the server measured this prompt, plus room for the
                 // reply. Both numbers absent (an overflow reported without counts) leaves this
@@ -2240,45 +2251,78 @@ namespace DevMind
         }
 
         /// <summary>
-        /// Removes the scratchpad message from history. Called at the top of every send, so
-        /// that no compaction or eviction pass ever sees one.
+        /// H-83: appends a copy of the current scratchpad to history when the model does not
+        /// already have it recently — and otherwise does nothing. Called just before the
+        /// request is built, after every compaction pass. The scratchpad is APPEND-ONLY:
+        /// <list type="bullet">
+        /// <item>Changed since the latest copy in history (or no copy left, e.g. after a
+        /// compaction or eviction dropped it): append an update copy.</item>
+        /// <item>Unchanged, but at least <see cref="ScratchpadReminderTokens"/> of history
+        /// appended since the latest copy: append a reminder copy.</item>
+        /// <item>Empty, or unchanged and recent: append nothing.</item>
+        /// </list>
         /// <para>
-        /// That ordering is the whole safety argument. MicroCompact clears history outright
-        /// and rebuilds it from the system message plus one synthetic user turn;
-        /// TrimOldestTurns forms removal groups over everything except the final message;
-        /// EvictStaleContext drops by turn age. Any of them could otherwise delete the live
-        /// scratchpad or carry a stale one forward. Rebuilding it after they run makes all
-        /// three impossible by construction, rather than by three separate exemptions that
-        /// would each have to stay correct as those passes change.
+        /// It used to be removed and re-inserted second-to-last on every send. On an engine
+        /// that can only continue a prompt that EXTENDS what it holds (Strata's Qwen4
+        /// engine), every scratchpad edit then forced a re-read of the whole prompt, because
+        /// the copy it held sat at a position the new prompt no longer had. Now a copy, once
+        /// sent, stays where it was until a compaction pass that already rebuilds the prefix,
+        /// so the next request always extends the previous one.
+        /// </para>
+        /// <para>
+        /// Placement: immediately before the last message — this send's own user message,
+        /// appended moments ago, so the copy is among this request's NEW messages and the
+        /// real user message keeps the final position. When no earlier user message exists
+        /// (a first send), the copy goes after it instead, so the task prompt stays the
+        /// first user message that compaction pins.
+        /// </para>
+        /// <para>
+        /// Stateless by design: it looks for the latest copy in history rather than
+        /// remembering what it sent, so every compaction, eviction and history reset is
+        /// covered without an exemption in any of them — a dropped copy is simply missing,
+        /// and is appended again. Idempotent within one send (the overflow retry calls it twice).
         /// </para>
         /// </summary>
-        private void RemoveScratchpadMessage()
-        {
-            for (int i = _conversationHistory.Count - 1; i >= 0; i--)
-            {
-                if (_conversationHistory[i].IsScratchpad)
-                    _conversationHistory.RemoveAt(i);
-            }
-        }
-
-        /// <summary>
-        /// Inserts the current scratchpad, if any, immediately before the last message.
-        /// Called just before the request is built — after every compaction pass.
-        /// <para>
-        /// Second-to-last is deliberate: late enough that changing it invalidates only the
-        /// tail of the KV cache (the point of moving it out of the system prompt), while
-        /// leaving the real user message in final position, where the generation prompt
-        /// follows it and the model's attention is strongest. Empty content inserts nothing,
-        /// so clearing the scratchpad removes the message rather than leaving a hollow one.
-        /// </para>
-        /// </summary>
-        private void InsertScratchpadMessage()
+        private void AppendScratchpadCopyIfNeeded()
         {
             if (string.IsNullOrWhiteSpace(_taskScratchpad)) return;
-            if (_conversationHistory.Count == 0) return;
+            if (_conversationHistory.Count < 2) return;
 
-            int index = Math.Max(1, _conversationHistory.Count - 1);
-            _conversationHistory.Insert(index, ChatMessage.Scratchpad(_taskScratchpad, _currentTurn));
+            int last = _conversationHistory.Count - 1;
+            int latestCopy = -1;
+            for (int i = last; i >= 1; i--)
+            {
+                if (_conversationHistory[i].IsScratchpad) { latestCopy = i; break; }
+            }
+
+            bool reminder;
+            if (latestCopy < 0
+                || !string.Equals(_conversationHistory[latestCopy].ScratchpadContent, _taskScratchpad, StringComparison.Ordinal))
+            {
+                reminder = false;
+            }
+            else
+            {
+                int since = 0;
+                for (int i = latestCopy + 1; i < _conversationHistory.Count; i++)
+                {
+                    var m = _conversationHistory[i];
+                    since += EstimateMessageTokens(m);
+                    if (m.ToolCalls != null)
+                        since += EstimateTokens(m.ToolCalls.ToString(Newtonsoft.Json.Formatting.None));
+                }
+                if (since < ScratchpadReminderTokens) return;
+                reminder = true;
+            }
+
+            bool earlierUser = false;
+            for (int i = 1; i < last; i++)
+            {
+                if (_conversationHistory[i].Role == "user") { earlierUser = true; break; }
+            }
+            int index = earlierUser ? last : _conversationHistory.Count;
+
+            _conversationHistory.Insert(index, ChatMessage.Scratchpad(_taskScratchpad, _currentTurn, reminder));
         }
 
         /// <summary>
@@ -5493,12 +5537,15 @@ namespace DevMind
         public IReadOnlyList<string> ImageSourcePdfs { get; }
 
         /// <summary>
-        /// True for the single harness-maintained scratchpad message. A structural marker
-        /// rather than a text match: this message is removed and rebuilt on every send, and
-        /// identifying it by scanning its content would fail the moment the model's own
-        /// scratchpad text happened to contain the header.
+        /// True for a harness-appended scratchpad copy (an update or a reminder). A structural
+        /// marker rather than a text match: identifying it by scanning content would fail the
+        /// moment the model's own text happened to contain the header. H-83: copies are
+        /// append-only — each stays in history once sent, and the latest is the current one.
         /// </summary>
         public bool IsScratchpad { get; }
+
+        /// <summary>The scratchpad text a scratchpad copy carries; null on every other message.</summary>
+        public string ScratchpadContent { get; }
 
         /// <summary>
         /// Builds the scratchpad message.
@@ -5512,8 +5559,12 @@ namespace DevMind
         /// backend renders in place.
         /// </para>
         /// </summary>
-        internal static ChatMessage Scratchpad(string content, int turn)
-            => new ChatMessage("user", $"--- CURRENT SCRATCHPAD ---\n{content}\n---", turn, isScratchpad: true);
+        internal static ChatMessage Scratchpad(string content, int turn, bool reminder = false)
+            => new ChatMessage("user",
+                reminder
+                    ? $"--- CURRENT SCRATCHPAD (reminder: unchanged since your last update) ---\n{content}\n---"
+                    : $"--- CURRENT SCRATCHPAD ---\n{content}\n---",
+                turn, isScratchpad: true, scratchpadContent: content);
 
         /// <summary>
         /// True for the H-71 one-shot harness note. Like <see cref="IsScratchpad"/>, a structural
@@ -5525,11 +5576,13 @@ namespace DevMind
         internal static ChatMessage HarnessNote(string content, int turn)
             => new ChatMessage("user", content, turn, isScratchpad: false, isHarnessNote: true);
 
-        private ChatMessage(string role, string content, int turn, bool isScratchpad, bool isHarnessNote = false)
+        private ChatMessage(string role, string content, int turn, bool isScratchpad, bool isHarnessNote = false,
+            string scratchpadContent = null)
             : this(role, content, turn)
         {
             IsScratchpad = isScratchpad;
             IsHarnessNote = isHarnessNote;
+            ScratchpadContent = scratchpadContent;
         }
 
         /// <summary>
