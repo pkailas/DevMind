@@ -1758,7 +1758,7 @@ Status values: **open**, **parked** (acknowledged, not scheduled), **fixed** (co
   Full DevMind.Core.Tests: 2268 total, 2267 passed, 1 skipped - baseline 2263/2262/1, +5 new.
 - **Known limits (review job-45, not fixed):** all need a `[FAIL]` more than 20 lines below its test name, never seen in real output. (6a) a test-only run (no build preamble) signs with the raw entry line, elapsed included, so it changes per run; (6b) the same with the adapter banner first signs different failures with the banner; (6c) a deep wrap followed by `Error Message:` signs different failures with that line; (6d) two deep-wrapped failures in one run sign by whichever comes first. 6a-6c match master; 6d is new. Cure if ever needed: use the identity fallback whenever a failed run yields no names, not only when a summary-noise line was picked.
 - **Field note (job-51, 5 Dec, deployed H-82 1.0.641):** rule (b1) took a PASSING test's display name as a compile error - a theory row's fixture text contained `error CS1061:`, so the guard reported a repeated CS1061 that did not exist. The agent saw through it. Possible later fix: skip lines that belong to passed tests (`Passed ...` / `[PASS]`) before rule (b).
-- **Status:** fixed, not yet deployed.
+- **Status:** fixed, deployed 1.0.645 (2026-12-05) - commit 7fb207c.
 
 ### H-83 - Every scratchpad update made Strata's Qwen4 engine re-read the whole prompt
 - **First seen:** 2026-12-05 - jobs 35-38 (Parsely / DevMind) on Strata's Qwen4 engine (strata-q4-lite,
@@ -1817,7 +1817,7 @@ Status values: **open**, **parked** (acknowledged, not scheduled), **fixed** (co
   "70596 of 73459", iteration 20 "74608 of 74905". Whether a reminder fired is not visible in the logs (no request
   dump); the requests where one would fall (~55-60K tokens) all resumed. job-46 (plain t1 brief) never used the
   scratchpad, so it proves nothing about H-83.
-- **Status:** fixed, not yet deployed.
+- **Status:** fixed, deployed 1.0.645 (2026-12-05) - commit 5e80b4c.
 
 ### H-84 - DevMind applied Qwen3.8's effort rules to every model
 - **First seen:** 2026-12-05 - read-only research of master 5e80b4c after Strata began serving Qwen4-35B-A3B
@@ -1893,4 +1893,4 @@ Status values: **open**, **parked** (acknowledged, not scheduled), **fixed** (co
   and passed the next with no code change. Mutation-checked: swapping the per-model lookup order fails exactly
   1 Core + 1 McpServer test; making the refusal ignore the word's source fails exactly the 2 source-aware refusal
   tests; both restored, green.
-- **Status:** fixed, not yet deployed.
+- **Status:** fixed, deployed 1.0.645 (2026-12-05) - commit 7776a0f.
