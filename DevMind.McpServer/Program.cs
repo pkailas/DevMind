@@ -8,10 +8,15 @@
 // Console.WriteLine). All diagnostics go to stderr (Console.Error).
 //
 // Usage:
-//   DevMind.McpServer [--root <working-directory>] [--dir <write-root>]...
+//   DevMind.McpServer [--root <working-directory>] [--dir <write-root>]... [--tools <name>[,<name>...]...]
 //   --dir is repeatable. Without --root the first --dir is also the working directory,
 //   which defaults to Environment.CurrentDirectory when no --dir is given.
 //   --root sets the working directory WITHOUT granting write access to it.
+//   --tools is repeatable and takes a comma-separated list of MCP tool names exactly as
+//   declared (case-sensitive; whitespace and empty entries ignored). With --tools, only
+//   the named tools are listed and any other tool call fails as an unknown tool; an
+//   unknown name (or no names at all) refuses the start. Without --tools every tool is
+//   exposed, exactly as before.
 //
 // v1.2: trace startup, exit, and env-dump events via DevMind.Trace.
 
@@ -19,6 +24,7 @@ using DevMind.McpServer;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using ModelContextProtocol.Server;
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -44,6 +50,21 @@ foreach (var message in rootArgs.Messages)
 string workingDirectory = rootArgs.WorkingDirectory;
 var additionalWriteRoots = rootArgs.AdditionalWriteRoots;
 var allWriteRoots = rootArgs.EffectiveWriteRoots;
+
+// ── Parse --tools arguments ──────────────────────────────────────
+// ServerToolArgs owns the --tools shape (see that file): a repeatable, comma-separated
+// allow-list of declared MCP tool names. Absent, the server exposes every tool exactly
+// as before; present, unknown names refuse the start before any host is built.
+
+var declaredTools = ServerToolArgs.DeclaredToolNames(typeof(DevMindTools), typeof(AgentTaskTools));
+var toolArgs = ServerToolArgs.Parse(args, declaredTools);
+
+if (toolArgs.Error != null)
+{
+    Console.Error.WriteLine(toolArgs.Error);
+    DmTrace.Shutdown(2);
+    Environment.Exit(2);
+}
 
 // ~/.devmind.env is the machine-local config convention (endpoints, DB connections,
 // SSH hosts, opt-in gates like DEVMIND_ALLOW_ELEVATION / DEVMIND_DB_ALLOW_WRITE).
@@ -137,6 +158,21 @@ builder.Services
     .WithStdioServerTransport()
     .WithTools<DevMindTools>()
     .WithTools<AgentTaskTools>();
+
+// --tools filtering: the server reads McpServerOptions.ToolCollection per request, so
+// removing the non-allowed tools here (after DI-based registration has populated it)
+// makes tools/list return only the named tools and turns any other call into an
+// "Unknown tool" error. Verified end-to-end against ModelContextProtocol 2.2.0.
+if (toolArgs.ToolFilter != null)
+{
+    var allowedTools = toolArgs.ToolFilter;
+    builder.Services.PostConfigure<McpServerOptions>(options =>
+        ServerToolArgs.FilterToolCollection(options, allowedTools));
+
+    Console.Error.WriteLine(
+        $"[McpServer] Tool filter active: exposing {allowedTools.Count} of {declaredTools.Count} tools: " +
+        string.Join(", ", allowedTools.OrderBy(n => n, StringComparer.Ordinal)));
+}
 
 await builder.Build().RunAsync();
 

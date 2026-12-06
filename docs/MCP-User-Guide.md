@@ -106,6 +106,35 @@ with a continuation brief.
 
 ---
 
+## Restricting the exposed tools (`--tools`)
+
+When another program starts its own copy of the DevMind MCP server, it can limit
+which tools that copy exposes with a repeatable `--tools` option:
+
+```
+DevMind.McpServer --dir C:\work\myrepo --tools web_search,web_fetch,read_file
+```
+
+- Names are the MCP tool names exactly as declared (case-sensitive). Whitespace
+  around a name is ignored and empty entries (`a,,b`) are dropped.
+- The flag is repeatable: `--tools a,b --tools c` means `a`, `b`, `c`.
+- With `--tools`, `tools/list` returns only the named tools, and a call to any
+  other tool fails as an unknown tool — it never runs.
+- Without `--tools` the server exposes every tool, exactly as before.
+- An unknown name — or `--tools` given with no names at all — refuses to start:
+  one line on stderr naming the unknown name(s) and listing the valid names,
+  then a non-zero exit code. Example:
+
+```
+[McpServer] Error: --tools name(s) not declared by this server: 'we_search'. Valid names: append_file, attach_image, clip_read, clip_write, create_file, ...
+```
+
+This is the supported way to hand a local chat server (or any other launcher) a
+small, safe subset of the tool set — e.g. `--tools web_search,web_fetch,read_file`
+for read-only web lookup plus file reading, with no shell, write, or task tools.
+
+---
+
 ## Granular tools
 
 These operate directly and return immediately. Highlights by category:
