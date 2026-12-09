@@ -61,6 +61,11 @@ namespace DevMind
         // on every other backend — behaviour there is byte-identical to before.
         private StrataLiveMonitor _liveMonitor;
 
+        // Turn-active gate: Timer.Dispose does not wait for a running callback, so a Tick
+        // that snapshotted before EndTurn's Stop could otherwise paint the live line AFTER
+        // SetReady and stick there. Every tick status-bar write goes through this gate.
+        private readonly TurnGate _turnGate = new TurnGate();
+
         public TuiLoopCallbacks(ILlmClient llmClient, TuiStatusBar statusBar, TuiAgenticHost host, View inputView)
         {
             _llmClient = llmClient;
@@ -169,6 +174,7 @@ namespace DevMind
                 Interlocked.Exchange(ref _firstTokenMs, -1);
                 _tickCount = 0;
                 _turnClock.Restart();
+                _turnGate.Begin();
                 StartTickerLocked();
                 EnsureLiveMonitorLocked();
                 // Start clears any previous snapshot, so a /new or a cancelled turn never
@@ -195,6 +201,10 @@ namespace DevMind
         {
             lock (_tickerLock)
             {
+                // Close the gate BEFORE any end-of-turn status write: a Tick already past
+                // its snapshot check enqueued its Invoke work under the lock (FIFO-ordered
+                // ahead of SetReady); one that arrives after this sees the closed gate.
+                _turnGate.End();
                 _turnTicker?.Dispose();
                 _turnTicker = null;
                 _turnClock.Stop();
@@ -296,23 +306,31 @@ namespace DevMind
             if (ModelStateLine.IsRenderable(live, _liveMonitor?.SeenBusyThisTurn ?? false))
             {
                 StatusState strataState = ModelStateLine.StateFor(live!);
-                _statusBar.SetState(
-                    ModelStateLine.Compose(live!, frame, elapsed, round, _thinkingMaxDepth, cancellable: true),
-                    strataState);
+                string strataText = ModelStateLine.Compose(
+                    live!, frame, elapsed, round, _thinkingMaxDepth, cancellable: true);
 
-                // tok/s now lives on the left — do not show it twice on the rate chip.
-                _statusBar.SetTokRate(0);
-
-                // Context meter at ~3 Hz from the server's own numbers: the FULL prompt
-                // (server.py sets prompt_tokens from len(prompt) — verified) plus
-                // everything generated so far, against the configured window. Same
-                // colour thresholds as SetContextMeter applies today.
+                (int used, int total)? usage = null;
                 if (tick % 3 == 0)
+                    usage = ModelStateLine.MeterUsage(live!, _llmClient.ServerContextSize);
+
+                // Gate the writes: a turn that ended while this Tick was computing must not
+                // paint over the Ready line. The writes only enqueue App.Invoke work, so the
+                // lock is held briefly and FIFO marshalling then orders any earlier write
+                // ahead of EndTurn's SetReady.
+                _turnGate.TryPaint(() =>
                 {
-                    (int used, int total)? usage = ModelStateLine.MeterUsage(live!, _llmClient.ServerContextSize);
+                    _statusBar.SetState(strataText, strataState);
+
+                    // tok/s now lives on the left — do not show it twice on the rate chip.
+                    _statusBar.SetTokRate(0);
+
+                    // Context meter at ~3 Hz from the server's own numbers: the FULL prompt
+                    // (server.py sets prompt_tokens from len(prompt) — verified) plus
+                    // everything generated so far, against the configured window. Same
+                    // colour thresholds as SetContextMeter applies today.
                     if (usage.HasValue)
                         _statusBar.SetContextMeter(usage.Value.used, usage.Value.total, live!.Reused ?? 0);
-                }
+                });
                 return;
             }
 
@@ -335,11 +353,9 @@ namespace DevMind
             // input/output split and the Esc affordance — lives in TuiStatusBar.Compose, so
             // the one live line has one format and one test.
             StatusState state = generating ? StatusState.Busy : StatusState.Thinking;
-            _statusBar.SetState(
-                TuiStatusBar.Compose(new StatusFields(
-                    frame, state, elapsed, round, _thinkingMaxDepth, inTok, outTok,
-                    cancellable: true)),
-                state);
+            string liveText = TuiStatusBar.Compose(new StatusFields(
+                frame, state, elapsed, round, _thinkingMaxDepth, inTok, outTok,
+                cancellable: true));
 
             // Live tok/s on the far-right rate chip — updates every tick and persists after
             // EndTurn (which finalizes it to the server-true rate), so there's always a tok/s
@@ -349,23 +365,34 @@ namespace DevMind
             // rate. Rendered in both phases so the rate shows during hidden reasoning and
             // tool-call-only turns, not just visible output.
             double serverRate = _llmClient.LiveTokensPerSecond;
-            if (serverRate > 0)
-                _statusBar.SetTokRate(serverRate);
-            else if (outTok > 0 && genSecs > 0)
-                _statusBar.SetTokRate(outTok / genSecs);
+            if (serverRate <= 0 && outTok > 0 && genSecs > 0)
+                serverRate = outTok / genSecs;
 
             // Live context meter at ~3 Hz: per-iteration server anchor + tokens
             // streamed this iteration. Resyncs to pure server truth at each
             // iteration boundary (RefreshContextMeter in RunTurnAsync) and at EndTurn.
+            (int anchor, int total)? meter = null;
             if (tick % 3 == 0)
+                meter = GetContextMetrics();
+
+            // Gate the writes against a turn that ended while this Tick was computing
+            // (see TurnGate). Values are computed above; only the check + enqueues run
+            // under the lock.
+            _turnGate.TryPaint(() =>
             {
-                var (anchor, total) = GetContextMetrics();
-                // outTok (computed above) already resolves to server-true LiveGeneratedTokens,
-                // or the streamed-delta fallback when the server reports no per-chunk usage.
-                // The cached share is the last response's cache_n (0 when the backend reports
-                // none or the count was reset — the meter then renders exactly as before).
-                _statusBar.SetContextMeter(anchor + outTok, total, _llmClient.LastCachedPromptTokens);
-            }
+                _statusBar.SetState(liveText, state);
+
+                if (serverRate > 0)
+                    _statusBar.SetTokRate(serverRate);
+
+                // outTok already resolves to server-true LiveGeneratedTokens, or the
+                // streamed-delta fallback when the server reports no per-chunk usage.
+                // The cached share is the last response's cache_n (0 when the backend
+                // reports none or the count was reset — the meter then renders exactly
+                // as before).
+                if (meter.HasValue)
+                    _statusBar.SetContextMeter(meter.Value.anchor + outTok, meter.Value.total, _llmClient.LastCachedPromptTokens);
+            });
         }
 
         // mm:ss.t (DevMindShell formatElapsedMs parity).
