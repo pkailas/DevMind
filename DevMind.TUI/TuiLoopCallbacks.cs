@@ -1,4 +1,4 @@
-﻿// File: TuiLoopCallbacks.cs  v3.2
+﻿// File: TuiLoopCallbacks.cs  v3.3
 // Copyright (c) iOnline Consulting LLC. All rights reserved.
 //
 // Terminal.Gui v2 implementation of ILoopCallbacks.
@@ -61,9 +61,9 @@ namespace DevMind
         // on every other backend — behaviour there is byte-identical to before.
         private StrataLiveMonitor _liveMonitor;
 
-        // Turn-active gate: Timer.Dispose does not wait for a running callback, so a Tick
-        // that snapshotted before EndTurn's Stop could otherwise paint the live line AFTER
-        // SetReady and stick there. Every tick status-bar write goes through this gate.
+        // Turn gate, checked when a tick's writes are APPLIED on the UI thread: EndTurn runs
+        // on the UI thread, where SetReady applies inline, so tick writes already queued from
+        // the timer thread would otherwise land after Ready and stick (see TurnGate).
         private readonly TurnGate _turnGate = new TurnGate();
 
         public TuiLoopCallbacks(ILlmClient llmClient, TuiStatusBar statusBar, TuiAgenticHost host, View inputView)
@@ -201,9 +201,9 @@ namespace DevMind
         {
             lock (_tickerLock)
             {
-                // Close the gate BEFORE any end-of-turn status write: a Tick already past
-                // its snapshot check enqueued its Invoke work under the lock (FIFO-ordered
-                // ahead of SetReady); one that arrives after this sees the closed gate.
+                // Close the turn BEFORE any end-of-turn status write: every tick write still
+                // queued, or still to come, checks the gate when it is applied and paints
+                // nothing once this has run.
                 _turnGate.End();
                 _turnTicker?.Dispose();
                 _turnTicker = null;
@@ -313,11 +313,9 @@ namespace DevMind
                 if (tick % 3 == 0)
                     usage = ModelStateLine.MeterUsage(live!, _llmClient.ServerContextSize);
 
-                // Gate the writes: a turn that ended while this Tick was computing must not
-                // paint over the Ready line. The writes only enqueue App.Invoke work, so the
-                // lock is held briefly and FIFO marshalling then orders any earlier write
-                // ahead of EndTurn's SetReady.
-                _turnGate.TryPaint(() =>
+                // Applied on the UI thread only if this turn is still open then (TurnGate):
+                // a write that lands after EndTurn's Ready paints nothing.
+                _statusBar.RunOnUi(_turnGate.Guard(() =>
                 {
                     _statusBar.SetState(strataText, strataState);
 
@@ -330,7 +328,7 @@ namespace DevMind
                     // colour thresholds as SetContextMeter applies today.
                     if (usage.HasValue)
                         _statusBar.SetContextMeter(usage.Value.used, usage.Value.total, live!.Reused ?? 0);
-                });
+                }));
                 return;
             }
 
@@ -375,10 +373,8 @@ namespace DevMind
             if (tick % 3 == 0)
                 meter = GetContextMetrics();
 
-            // Gate the writes against a turn that ended while this Tick was computing
-            // (see TurnGate). Values are computed above; only the check + enqueues run
-            // under the lock.
-            _turnGate.TryPaint(() =>
+            // Applied on the UI thread only if this turn is still open then (see TurnGate).
+            _statusBar.RunOnUi(_turnGate.Guard(() =>
             {
                 _statusBar.SetState(liveText, state);
 
@@ -392,7 +388,7 @@ namespace DevMind
                 // as before).
                 if (meter.HasValue)
                     _statusBar.SetContextMeter(meter.Value.anchor + outTok, meter.Value.total, _llmClient.LastCachedPromptTokens);
-            });
+            }));
         }
 
         // mm:ss.t (DevMindShell formatElapsedMs parity).

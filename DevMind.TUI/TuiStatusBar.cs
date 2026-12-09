@@ -1,4 +1,4 @@
-﻿// File: TuiStatusBar.cs  v1.3
+﻿// File: TuiStatusBar.cs  v1.4
 // Copyright (c) iOnline Consulting LLC. All rights reserved.
 //
 // Composed-Labels status row for the DevMind TUI (Phase 2 of the presentation
@@ -413,6 +413,18 @@ namespace DevMind
                 Normal = new TgAttribute(fg, BgBlack),
             });
         }
+
+        /// <summary>
+        /// Run <paramref name="action"/> on the UI thread (queued from any other thread). The
+        /// mutators called inside it then apply inline (IApplication.Invoke on the UI thread
+        /// runs its action at once; TurnTeardownMarshalTests pins that), so a check the action
+        /// makes first holds for the writes it guards. TuiLoopCallbacks.Tick uses it with
+        /// TurnGate.Guard so a tick write queued before EndTurn cannot land after Ready.
+        /// </summary>
+        internal void RunOnUi(Action action) => OnUi(action);
+
+        /// <summary>The left state segment's current text (tests; read on the UI thread).</summary>
+        internal string StateText => _stateLabel.Text;
 
         // Marshal to the UI thread via the instance IApplication (null before
         // app.Run attaches the window — then we are still on the main thread).
