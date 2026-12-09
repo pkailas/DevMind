@@ -56,6 +56,11 @@ namespace DevMind
         private int  _thinkingDepth;
         private int  _thinkingMaxDepth;
 
+        // Strata only: polls the server's /metrics `live` block once per second for the
+        // whole turn (BeginTurn → EndTurn) and feeds the model-state left segment. Null
+        // on every other backend — behaviour there is byte-identical to before.
+        private StrataLiveMonitor _liveMonitor;
+
         public TuiLoopCallbacks(ILlmClient llmClient, TuiStatusBar statusBar, TuiAgenticHost host, View inputView)
         {
             _llmClient = llmClient;
@@ -165,7 +170,23 @@ namespace DevMind
                 _tickCount = 0;
                 _turnClock.Restart();
                 StartTickerLocked();
+                EnsureLiveMonitorLocked();
+                // Start clears any previous snapshot, so a /new or a cancelled turn never
+                // carries a stale sample into this one.
+                _liveMonitor?.Start();
             }
+        }
+
+        /// <summary>
+        /// Create the /metrics monitor — but only for a Strata backend, and only once the
+        /// effective ServerType is known (startup auto-detection may resolve it mid-run).
+        /// Checked at every BeginTurn: a backend that is not Strata never gets a monitor.
+        /// </summary>
+        private void EnsureLiveMonitorLocked()
+        {
+            if (_liveMonitor != null) return;
+            if (_llmClient is LlmClient concrete && concrete.ServerType == LlmServerType.Strata)
+                _liveMonitor = new StrataLiveMonitor(concrete.ServerRoot + "/metrics");
         }
 
         /// <summary>The turn is over (done, cancelled, or errored): stop the ticker,
@@ -177,6 +198,9 @@ namespace DevMind
                 _turnTicker?.Dispose();
                 _turnTicker = null;
                 _turnClock.Stop();
+                // Stop polling and clear the snapshot: an idle TUI makes no /metrics
+                // requests, and a poll that outlives the turn is dropped, not rendered.
+                _liveMonitor?.Stop();
             }
 
             RefreshContextMeter();
@@ -231,7 +255,7 @@ namespace DevMind
         public void RefreshContextMeter()
         {
             var (used, total) = GetContextMetrics();
-            _statusBar.SetContextMeter(used, total);
+            _statusBar.SetContextMeter(used, total, _llmClient.LastCachedPromptTokens);
         }
 
         // ── Ticker ───────────────────────────────────────────────────────────────
@@ -256,6 +280,41 @@ namespace DevMind
             // (round 1..depthCap), so display _thinkingDepth + 1 against the configured
             // cap (_thinkingMaxDepth = options.AgenticLoopMaxDepth, the persistent /depth-cap).
             int round = _thinkingDepth + 1;
+
+            // ── Strata: server-true model state ─────────────────────────────────────
+            // When a fresh /metrics snapshot exists, the server's own phase and numbers
+            // drive the left segment (and the context meter); the client-estimated
+            // figures below are the fallback for every other case — non-Strata backend,
+            // endpoint 404/unreachable, stale sample, parse failure — which then renders
+            // exactly what it renders today. A failed poll never surfaces in the bar;
+            // StrataLiveMonitor logs it once per turn instead.
+            // Idle is only renderable once a busy snapshot has been seen this turn: at
+            // BeginTurn the server is still idle until DevMind's first request reaches it,
+            // and rendering that as "Running tools" would flash a phase that has not
+            // started. Before the first busy sample the fallback rendering below stands in.
+            StrataLiveSnapshot live = _liveMonitor?.Latest;
+            if (ModelStateLine.IsRenderable(live, _liveMonitor?.SeenBusyThisTurn ?? false))
+            {
+                StatusState strataState = ModelStateLine.StateFor(live!);
+                _statusBar.SetState(
+                    ModelStateLine.Compose(live!, frame, elapsed, round, _thinkingMaxDepth, cancellable: true),
+                    strataState);
+
+                // tok/s now lives on the left — do not show it twice on the rate chip.
+                _statusBar.SetTokRate(0);
+
+                // Context meter at ~3 Hz from the server's own numbers: the FULL prompt
+                // (server.py sets prompt_tokens from len(prompt) — verified) plus
+                // everything generated so far, against the configured window. Same
+                // colour thresholds as SetContextMeter applies today.
+                if (tick % 3 == 0)
+                {
+                    (int used, int total)? usage = ModelStateLine.MeterUsage(live!, _llmClient.ServerContextSize);
+                    if (usage.HasValue)
+                        _statusBar.SetContextMeter(usage.Value.used, usage.Value.total, live!.Reused ?? 0);
+                }
+                return;
+            }
 
             // Server-true live token counts populate during BOTH the thinking and generating
             // phases — llama-server's per-chunk timings (and vLLM usage) advance on reasoning
@@ -303,7 +362,9 @@ namespace DevMind
                 var (anchor, total) = GetContextMetrics();
                 // outTok (computed above) already resolves to server-true LiveGeneratedTokens,
                 // or the streamed-delta fallback when the server reports no per-chunk usage.
-                _statusBar.SetContextMeter(anchor + outTok, total);
+                // The cached share is the last response's cache_n (0 when the backend reports
+                // none or the count was reset — the meter then renders exactly as before).
+                _statusBar.SetContextMeter(anchor + outTok, total, _llmClient.LastCachedPromptTokens);
             }
         }
 

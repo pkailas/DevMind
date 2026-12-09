@@ -384,6 +384,12 @@ namespace DevMind
         public double LastPromptMs { get; private set; }
         public double LastGeneratedMs { get; private set; }
         public int LastContextUsed { get; private set; }   // n_past
+
+        /// <summary>cache_n from the last response's server timings — prompt tokens the KV
+        /// cache already held. 0 when the backend reports no cache_n; reset with
+        /// LastContextUsed so /new and compaction cannot show a stale cached figure.</summary>
+        public int LastCachedPromptTokens { get; private set; }
+
         public int ServerContextSize { get; private set; } // n_ctx
 
         /// <summary>Raised once context-size detection has resolved for the first message,
@@ -512,6 +518,22 @@ namespace DevMind
         {
             get => _serverTypeOverride ?? _options.ServerType;
             private set => _serverTypeOverride = value;
+        }
+
+        /// <summary>
+        /// The server root: the configured endpoint with a trailing <c>/v1</c> stripped
+        /// (same normalization as the health/props probes). Base for endpoints that live
+        /// outside the OpenAI-compatible prefix, e.g. Strata's <c>/metrics</c>.
+        /// </summary>
+        public string ServerRoot
+        {
+            get
+            {
+                string baseUrl = _baseUrl ?? string.Empty;
+                return baseUrl.EndsWith("/v1", StringComparison.OrdinalIgnoreCase)
+                    ? baseUrl.Substring(0, baseUrl.Length - 3)
+                    : baseUrl;
+            }
         }
 
         // ── vLLM wall-clock generation timing ───────────────────────────────
@@ -1969,6 +1991,7 @@ namespace DevMind
             NearlineCache.Clear();
             _microCompactWatermark = 0;
             LastContextUsed = 0;
+            LastCachedPromptTokens = 0;
             _lastServerCountIndex = 0;
             _previousContextUsed = 0;
             _contextDeltas.Clear();
@@ -2954,6 +2977,7 @@ namespace DevMind
 
             // Step 6: Reset server tracking state
             LastContextUsed = 0;
+            LastCachedPromptTokens = 0;
             _lastServerCountIndex = 0;
             _previousContextUsed = 0;
             _contextDeltas.Clear();
@@ -3272,6 +3296,7 @@ namespace DevMind
 
             // Reset stale server data — history changed, n_past is no longer valid
             LastContextUsed = 0;
+            LastCachedPromptTokens = 0;
             _lastServerCountIndex = 0;
             _previousContextUsed = 0;
             _historyMutatedThisSend = true;
@@ -4618,6 +4643,7 @@ namespace DevMind
 
                 int promptN = timings["prompt_n"]?.Value<int>() ?? 0;
                 int cacheN = timings["cache_n"]?.Value<int>() ?? 0;
+                LastCachedPromptTokens = cacheN;   // the TUI meter's cached share; 0 when the backend reports none
                 double promptMs = timings["prompt_ms"]?.Value<double>() ?? 0;
                 int predictedN = timings["predicted_n"]?.Value<int>() ?? 0;
                 double predictedMs = timings["predicted_ms"]?.Value<double>() ?? 0;
@@ -4917,6 +4943,7 @@ namespace DevMind
                     // alone would badly undercount "in".
                     int promptN = timings["prompt_n"]?.Value<int>() ?? 0;
                     int cacheN = timings["cache_n"]?.Value<int>() ?? 0;
+                    LastCachedPromptTokens = cacheN;   // keep the meter's cached share current mid-stream
                     int promptTotal = promptN + cacheN;
                     if (promptTotal > LivePromptTokens) LivePromptTokens = promptTotal;
                 }

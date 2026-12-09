@@ -204,24 +204,42 @@ namespace DevMind
         public void SetBusy(string text) => SetState(text, StatusState.Busy);
 
         /// <summary>
-        /// Update the context meter. With a known total: "52,363 / 256k (20%)",
-        /// dim under 70% utilization, amber to 90%, red above. Total unknown
-        /// (no server response yet): "~N tok" estimate, dim.
+        /// Pure meter text. With a known total: "52,363 / 256k (20%)", plus
+        /// " · 122,366 cached" when the last response reused that many prompt tokens
+        /// from the KV cache (0 or unknown → no suffix, text is exactly today's).
+        /// Total unknown (no server response yet): "~N tok" estimate with no cached
+        /// suffix — the cached share of an estimate is not meaningful — empty when
+        /// nothing is known.
         /// </summary>
-        public void SetContextMeter(int used, int total)
+        public static string FormatMeterText(int used, int total, int cached)
         {
-            string text;
-            TgColor color;
             if (total > 0)
             {
                 double util = (double)used / total;
                 int pct = (int)Math.Round(util * 100.0);
+                string text = $"{used:N0} / {total / 1024}k ({pct}%)";
+                return cached > 0 ? text + $" · {cached:N0} cached" : text;
+            }
+            return used > 0 ? $"~{used:N0} tok" : "";
+        }
+
+        /// <summary>
+        /// Update the context meter. With a known total: "52,363 / 256k (20%)",
+        /// dim under 70% utilization, amber to 90%, red above; a positive <paramref name="cached"/>
+        /// appends " · N cached". Total unknown (no server response yet): "~N tok"
+        /// estimate, dim. Colour is keyed on utilization only.
+        /// </summary>
+        public void SetContextMeter(int used, int total, int cached = 0)
+        {
+            string text = FormatMeterText(used, total, cached);
+            TgColor color;
+            if (total > 0)
+            {
+                double util = (double)used / total;
                 color = util < 0.70 ? FgDim : util < 0.90 ? FgAmber : FgError;
-                text = $"{used:N0} / {total / 1024}k ({pct}%)";
             }
             else
             {
-                text = used > 0 ? $"~{used:N0} tok" : "";
                 color = FgDim;
             }
 

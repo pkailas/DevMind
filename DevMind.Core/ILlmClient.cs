@@ -28,6 +28,12 @@ namespace DevMind
         /// <summary>Server-reported tokens-in-use from the last response (n_past). 0 until first response.</summary>
         int LastContextUsed { get; }
 
+        /// <summary>cache_n from the last response's server timings — the prompt tokens the KV
+        /// cache already held. 0 when the backend reports no cache_n, or when the count was
+        /// reset with LastContextUsed (/new, compaction), so consumers omit any cached-share
+        /// display rather than showing a stale figure.</summary>
+        int LastCachedPromptTokens { get; }
+
         /// <summary>Generated-token count from the last response's server timings (predicted_n). 0 until first response.</summary>
         int LastGeneratedTokens { get; }
 

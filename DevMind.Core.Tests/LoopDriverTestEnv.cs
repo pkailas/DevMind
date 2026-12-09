@@ -262,6 +262,7 @@ namespace DevMind.Core.Tests
         public int ServerContextSize => 0;
         public int MaxPromptTokens => 0;
         public int LastContextUsed => 0;
+        public int LastCachedPromptTokens => 0;
         public int LastGeneratedTokens => 0;
         public int LiveGeneratedTokens => 0;
         public int LivePromptTokens => 0;
