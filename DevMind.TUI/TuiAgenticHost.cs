@@ -3171,15 +3171,7 @@ namespace DevMind
                 _shellRunner.WorkingDirectory);
 
         private static string ComputePatchedContent(PatchResolveResult r)
-        {
-            var blocks = r.ResolvedBlocks
-                .OrderByDescending(b => b.origStart)
-                .ToList();
-            string updated = r.OriginalContent;
-            foreach (var (origStart, origEnd, finalReplace) in blocks)
-                updated = updated.Substring(0, origStart) + finalReplace + updated.Substring(origEnd);
-            return updated;
-        }
+            => PatchEngine.ComputePatchedContent(r);
 
         private void CaptureFileSnapshot(string fullPath) => _fileSnapshots.Capture(fullPath);
 

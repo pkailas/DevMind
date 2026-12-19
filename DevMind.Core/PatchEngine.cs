@@ -929,6 +929,22 @@ namespace DevMind
         }
 
         /// <summary>
+        /// The content a resolved patch would produce, computed in memory without touching disk.
+        /// Used by diff previews (the agent hosts' patch card, the MCP server's dry_run) so the
+        /// preview is built from the same resolved blocks that <see cref="ApplyPatch"/> writes.
+        /// </summary>
+        public static string ComputePatchedContent(PatchResolveResult resolved)
+        {
+            var blocks = resolved.ResolvedBlocks
+                .OrderByDescending(b => b.origStart)
+                .ToList();
+            string updated = resolved.OriginalContent;
+            foreach (var (origStart, origEnd, finalReplace) in blocks)
+                updated = updated.Substring(0, origStart) + finalReplace + updated.Substring(origEnd);
+            return updated;
+        }
+
+        /// <summary>
         /// Applies a resolved patch: computes the updated content, creates a timestamped
         /// backup, and writes the file. Does not touch the backup stack, file cache, or
         /// VS document reload — those are the extension wrapper's responsibility.

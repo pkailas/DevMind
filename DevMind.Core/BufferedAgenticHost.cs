@@ -1899,15 +1899,7 @@ namespace DevMind
         // Applies resolved patch blocks to OriginalContent in memory — used by ShowDiffPreviewAsync
         // to generate the before/after diff without writing to disk.
         private static string ComputePatchedContent(PatchResolveResult r)
-        {
-            var blocks = r.ResolvedBlocks
-                .OrderByDescending(b => b.origStart)
-                .ToList();
-            string updated = r.OriginalContent;
-            foreach (var (origStart, origEnd, finalReplace) in blocks)
-                updated = updated.Substring(0, origStart) + finalReplace + updated.Substring(origEnd);
-            return updated;
-        }
+            => PatchEngine.ComputePatchedContent(r);
 
         private void CaptureFileSnapshot(string fullPath) => _fileSnapshots.Capture(fullPath);
 

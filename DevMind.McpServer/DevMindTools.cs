@@ -774,6 +774,7 @@ internal sealed class DevMindTools
         [Description("Exact text to find (verbatim from read_file output). Omit when using 'edits'.")] string? find = null,
         [Description("Replacement text. Omit when using 'edits'.")] string? replace = null,
         [Description("Batch of {find, replace} edits applied to this file in one atomic patch (all succeed or none). When provided, top-level find/replace are ignored.")] PatchEdit[]? edits = null,
+        [Description("When true, resolve the edit and return the unified diff it WOULD apply, without writing the file.")] bool dry_run = false,
         CancellationToken cancellationToken = default)
     {
         return await _svc.EnqueueAsync(async () =>
@@ -808,8 +809,9 @@ internal sealed class DevMindTools
                 string fileNameOnly = Path.GetFileName(fullPath) ?? filename;
                 string cacheKey     = Path.GetFullPath(fullPath);
 
-                // Capture pre-patch baseline for diff_file.
-                _svc.TrySnapshot(fullPath);
+                // Capture pre-patch baseline for diff_file (not for a dry run: nothing is written).
+                if (!dry_run)
+                    _svc.TrySnapshot(fullPath);
 
                 // Read file content preserving encoding (matches what PatchEngine writes back).
                 var (content, encoding) = PatchEngine.ReadFilePreservingEncoding(fullPath);
@@ -836,6 +838,21 @@ internal sealed class DevMindTools
                         ? errorLog.ToString().Trim()
                         : "find text not found or is ambiguous — read_file first and copy the text verbatim";
                     return $"patch_file: failed — {detail}";
+                }
+
+                // Dry run: the diff this edit WOULD apply, built from the same resolved blocks
+                // ApplyPatch writes, and refused by the same C# syntax gate — so a preview never
+                // shows an edit the real call would then reject. Nothing is written or cached.
+                if (dry_run)
+                {
+                    string proposed = PatchEngine.ComputePatchedContent(resolved);
+                    string? dryRefusal = CSharpSyntaxGate.Check(fullPath, content, proposed);
+                    if (dryRefusal != null)
+                        return $"patch_file: failed — {dryRefusal}";
+                    string dOld = content.Replace("\r\n", "\n").Replace("\r", "\n");
+                    string dNew = proposed.Replace("\r\n", "\n").Replace("\r", "\n");
+                    return $"patch_file: DRY RUN for {fullPath} (confidence: {resolved.Confidence})\n" +
+                           DiffHelper.GenerateUnifiedDiff(fileNameOnly, dOld.Split('\n'), dNew.Split('\n'));
                 }
 
                 string backupDir = Path.Combine(Path.GetTempPath(), "DevMind", "McpServer");
@@ -886,8 +903,9 @@ internal sealed class DevMindTools
     public Task<string> CreateFile(
         [Description("Absolute file path (must be inside the working directory).")] string filename,
         [Description("The complete content for the new file.")] string content,
+        [Description("When true, validate and return the diff this write WOULD make, without creating the file.")] bool dry_run = false,
         CancellationToken cancellationToken = default)
-        => WriteFileCore("create_file", filename, content, overwrite: false, cancellationToken);
+        => WriteFileCore("create_file", filename, content, overwrite: false, dry_run, cancellationToken);
 
     [McpServerTool(Name = "write_file")]
     [Description(
@@ -898,8 +916,9 @@ internal sealed class DevMindTools
     public Task<string> WriteFile(
         [Description("Absolute file path (must be inside the working directory).")] string filename,
         [Description("The complete content to write.")] string content,
+        [Description("When true, validate and return the diff this write WOULD make, without writing the file.")] bool dry_run = false,
         CancellationToken cancellationToken = default)
-        => WriteFileCore("write_file", filename, content, overwrite: true, cancellationToken);
+        => WriteFileCore("write_file", filename, content, overwrite: true, dry_run, cancellationToken);
 
     /// <summary>
     /// Shared body for create_file / write_file. EVERYTHING is inside the outer
@@ -909,7 +928,7 @@ internal sealed class DevMindTools
     /// worked; a path-containment throw or a null argument must surface as text).
     /// </summary>
     private async Task<string> WriteFileCore(
-        string toolName, string filename, string content, bool overwrite, CancellationToken cancellationToken)
+        string toolName, string filename, string content, bool overwrite, bool dryRun, CancellationToken cancellationToken)
     {
         try
         {
@@ -936,6 +955,16 @@ internal sealed class DevMindTools
                         existed ? PatchEngine.ReadFilePreservingEncoding(fullPath).content : null, content);
                     if (syntaxRefusal != null)
                         return $"{toolName}: failed — {syntaxRefusal}";
+
+                    // Dry run: the diff this write WOULD make. Nothing is written, created or cached.
+                    if (dryRun)
+                    {
+                        string oldText = existed ? PatchEngine.ReadFilePreservingEncoding(fullPath).content : "";
+                        string dOld = oldText.Replace("\r\n", "\n").Replace("\r", "\n");
+                        string dNew = content.Replace("\r\n", "\n").Replace("\r", "\n");
+                        return $"{toolName}: DRY RUN for {fullPath} ({(existed ? "overwrite" : "new file")})\n" +
+                               DiffHelper.GenerateUnifiedDiff(Path.GetFileName(fullPath), dOld.Split('\n'), dNew.Split('\n'));
+                    }
 
                     // Snapshot the original content before first mutation (for diff_file).
                     if (existed)
