@@ -27,6 +27,8 @@ namespace DevMind
             // Load ~/.devmind.env before any env var reads.
             EnvFileLoader.Load();
             var options = CliOptions.FromArgs(args);
+            // Lets LlmClient recognise a served model with no thinking off switch (Muse Glimmer).
+            options.ModelProfileAliases = ModelProfiles.ConfiguredAliases();
 
             // Context file discovery: check working dir then git root.
             string devMindContext = LoadContextFile(options.WorkingDirectory);

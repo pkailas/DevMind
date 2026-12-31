@@ -2,6 +2,7 @@
 // Copyright (c) iOnline Consulting LLC. All rights reserved.
 
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Text.Json;
 
@@ -51,6 +52,8 @@ namespace DevMind
         public bool   ShowDebugOutput          { get; set; } = false;
         public bool   ShowContextBudget        { get; set; } = true;
         public bool   ShowLlmThinking          { get; set; } = false;
+        /// <summary>See <see cref="ILlmOptions.ModelProfileAliases"/>.</summary>
+        public IDictionary<string, string> ModelProfileAliases { get; set; }
         public ContextEvictionMode ContextEviction { get; set; } = ContextEvictionMode.Balanced;
         public int    ManualContextSize        { get; set; } = 0;
         public LlmServerType ServerType        { get; set; } = LlmServerType.LlamaServer;

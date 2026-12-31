@@ -50,7 +50,28 @@ namespace DevMind.McpServer.Tests
             Environment.SetEnvironmentVariable("DEVMIND_GLOBAL_DIR", _priorGlobalDir);
             Environment.SetEnvironmentVariable("DEVMIND_ENDPOINT", _priorEndpoint);
             Environment.SetEnvironmentVariable("DEVMIND_API_KEY", _priorApiKey);
+            // Remove junctions first: Directory.Delete on a junction deletes the
+            // target through the link, so never let the recursive delete see one.
+            foreach (string link in _junctions)
+            {
+                try { Directory.Delete(link, recursive: false); } catch { /* already gone */ }
+            }
             try { Directory.Delete(_root, recursive: true); } catch { }
+        }
+
+        private readonly List<string> _junctions = new();
+
+        /// <summary>Create a junction (no admin needed) from <paramref name="link"/>
+        /// to <paramref name="target"/> and remember it for Dispose cleanup.</summary>
+        private void MakeJunction(string link, string target)
+        {
+            Process.Start(new ProcessStartInfo("cmd.exe", $"/c mklink /J \"{link}\" \"{target}\"")
+            {
+                CreateNoWindow = true,
+                UseShellExecute = false,
+            })!.WaitForExit();
+            Assert.True(Directory.Exists(link), $"junction not created: {link}");
+            _junctions.Add(link);
         }
 
         private string WorkDir(string name)
@@ -145,6 +166,56 @@ namespace DevMind.McpServer.Tests
             string plain2 = WorkDir("plain2");
             Assert.Equal(Path.GetFullPath(plain).ToLowerInvariant(), BackendSlots.DirectoryKey(plain));
             Assert.NotEqual(BackendSlots.DirectoryKey(plain), BackendSlots.DirectoryKey(plain2));
+        }
+
+        [Fact]
+        public void DirectoryKey_JunctionToRepo_SharesKeyWithRealPath()
+        {
+            string repo = GitDir("real_repo");
+            string link = Path.Combine(_root, "link_repo");
+            MakeJunction(link, repo);
+            Assert.Equal(BackendSlots.DirectoryKey(repo), BackendSlots.DirectoryKey(link));
+            Assert.Equal(BackendSlots.DirectoryKey(repo), BackendSlots.DirectoryKey(Path.Combine(link, ".git")));
+        }
+
+        [Fact]
+        public void DirectoryKey_FolderBelowJunctionedParent_SharesKeyWithRealPath()
+        {
+            string realParent = GitDir("real_parent");
+            string realSub = Path.Combine(realParent, "sub");
+            Directory.CreateDirectory(realSub);
+            string linkParent = Path.Combine(_root, "link_parent");
+            MakeJunction(linkParent, realParent);
+            string linkSub = Path.Combine(linkParent, "sub");
+            Assert.Equal(BackendSlots.DirectoryKey(realParent), BackendSlots.DirectoryKey(linkSub));
+            Assert.Equal(BackendSlots.DirectoryKey(realSub), BackendSlots.DirectoryKey(linkSub));
+            // A plain (no-.git) folder below a junctioned parent keys by the real path.
+            string plainReal = WorkDir("plain_real");
+            string plainLink = Path.Combine(_root, "plain_link");
+            MakeJunction(plainLink, plainReal);
+            Assert.Equal(BackendSlots.DirectoryKey(plainReal), BackendSlots.DirectoryKey(plainLink));
+        }
+
+        [Fact]
+        public void DirectoryKey_MissingDirectory_ReturnsKeyWithoutThrowing()
+        {
+            string missing = Path.Combine(_root, "missing_repo");
+            string key = BackendSlots.DirectoryKey(missing); // must not throw
+            Assert.Equal(Path.GetFullPath(missing).TrimEnd('\\', '/').ToLowerInvariant(), key);
+            string missingSub = Path.Combine(missing, "sub");
+            Assert.Equal(Path.GetFullPath(missingSub).TrimEnd('\\', '/').ToLowerInvariant(),
+                BackendSlots.DirectoryKey(missingSub));
+        }
+
+        [Fact]
+        public void DirectoryKey_SeparateWorktrees_StillDiffer()
+        {
+            string repo1 = GitDir("repo1");
+            string repo2 = GitDir("repo2");
+            string link1 = Path.Combine(_root, "link1");
+            MakeJunction(link1, repo1);
+            Assert.NotEqual(BackendSlots.DirectoryKey(repo1), BackendSlots.DirectoryKey(repo2));
+            Assert.NotEqual(BackendSlots.DirectoryKey(link1), BackendSlots.DirectoryKey(repo2));
         }
 
         [Fact]

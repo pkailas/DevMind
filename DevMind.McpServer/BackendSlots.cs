@@ -10,6 +10,7 @@
 
 using System;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 
@@ -44,12 +45,14 @@ namespace DevMind.McpServer
 
         /// <summary>Nearest ancestor of <paramref name="workingDir"/> containing a
         /// .git directory or .git file (worktrees keep their own key), else the
-        /// full path. Normalised, case-insensitive.</summary>
+        /// full path. Normalised, case-insensitive. The real (junction-free) path
+        /// is resolved first, so C:\link\repo and C:\real\repo share one key.</summary>
         internal static string DirectoryKey(string workingDir)
         {
             try
             {
-                string dir = Path.GetFullPath(workingDir);
+                string dir = ResolveFinalPath(workingDir) ?? Path.GetFullPath(workingDir);
+                string start = dir;
                 while (true)
                 {
                     string gitDir = Path.Combine(dir, ".git");
@@ -57,7 +60,7 @@ namespace DevMind.McpServer
                         return NormalizeKey(dir);
                     string? parent = Path.GetDirectoryName(dir);
                     if (parent == null || string.Equals(parent, dir, StringComparison.OrdinalIgnoreCase))
-                        return NormalizeKey(workingDir);
+                        return NormalizeKey(start);
                     dir = parent;
                 }
             }
@@ -66,5 +69,48 @@ namespace DevMind.McpServer
 
         private static string NormalizeKey(string path) =>
             Path.GetFullPath(path).TrimEnd('\\', '/').ToLowerInvariant();
+
+        /// <summary>
+        /// The real (junction-free) path of an existing directory, or null when it
+        /// cannot be resolved (missing, network error, non-Windows). Never throws.
+        /// Resolves the directory itself and every ancestor through one handle:
+        /// CreateFileW with FILE_FLAG_BACKUP_SEMANTICS (no access rights, share
+        /// all) + GetFinalPathNameByHandleW (VOLUME_NAME_DOS), stripping the
+        /// \\?\ and \\?\UNC\ prefixes.
+        /// </summary>
+        private static string? ResolveFinalPath(string path)
+        {
+            try
+            {
+                IntPtr handle = CreateFileW(path, 0, 0x7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero);
+                if (handle == new IntPtr(-1)) return null;
+                try
+                {
+                    int len = GetFinalPathNameByHandleW(handle, null, 0, 0);
+                    if (len <= 0) return null;
+                    var buf = new char[len];
+                    int got = GetFinalPathNameByHandleW(handle, buf, len, 0);
+                    if (got <= 0) return null;
+                    string result = new string(buf, 0, got);
+                    if (result.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase))
+                        result = @"\\" + result.Substring(8);
+                    else if (result.StartsWith(@"\\?\", StringComparison.OrdinalIgnoreCase))
+                        result = result.Substring(4);
+                    return result;
+                }
+                finally { CloseHandle(handle); }
+            }
+            catch { return null; }
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        private static extern IntPtr CreateFileW(string lpFileName, uint dwDesiredAccess, uint dwShareMode,
+            IntPtr lpSecurityAttributes, uint dwCreationDisposition, uint dwFlagsAndAttributes, IntPtr hTemplateFile);
+
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        private static extern int GetFinalPathNameByHandleW(IntPtr hFile, char[]? lpszFilePath, int cchFilePath, uint dwFlags);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool CloseHandle(IntPtr hObject);
     }
 }

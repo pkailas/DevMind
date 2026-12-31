@@ -7,6 +7,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Net.Http;
 using System.Security.Cryptography;
 using System.Text;
@@ -303,6 +304,9 @@ namespace DevMind
         private string _baseUrl;
         private string _apiKey;
         private int _contextSize = 13372; // fallback default
+        // The model id startup detection read (/v1/models id, else /props model_alias): the
+        // ModelProfiles key BuildTemplateKwargs looks up. Null when no probe named one.
+        private string _serverModelId;
         private ContextBudget _budget;
         private Task _contextDetectionTask; // awaited in SendMessageAsync to ensure accurate budget on first message
 
@@ -795,6 +799,7 @@ namespace DevMind
             // regardless of where the context size came from. It re-enters the same helper,
             // which is then a no-op.
             TryApplyManualContextSize();
+            _serverModelId = null; // a new endpoint may serve another model
             _contextDetectionTask = DetectContextSizeAsync();
         }
 
@@ -1104,6 +1109,7 @@ namespace DevMind
         private int ReadLlamaProps(JObject data)
         {
             ApplyModelNameHint(data?["model_path"]?.ToString() ?? data?["model_alias"]?.ToString());
+            _serverModelId ??= data?["model_alias"]?.ToString();
             return data?["default_generation_settings"]?["n_ctx"]?.Value<int>() ?? 0;
         }
 
@@ -1205,6 +1211,8 @@ namespace DevMind
                     var data = JObject.Parse(content);
                     if (data?["data"] is JArray models)
                     {
+                        _serverModelId = models.Select(m => (m as JObject)?["id"]?.ToString())
+                            .FirstOrDefault(id => !string.IsNullOrWhiteSpace(id));
                         foreach (var model in models)
                         {
                             if ((model as JObject)?["owned_by"]?.ToString() == "vllm")
@@ -3486,7 +3494,7 @@ namespace DevMind
                     ["stream"] = false,
                     ["max_tokens"] = 800,
                     ["temperature"] = 0.3,
-                    ["chat_template_kwargs"] = new JObject { ["enable_thinking"] = false }
+                    ["chat_template_kwargs"] = BuildTemplateKwargs(thinking: false)
                 };
 
                 string modelName = _options.ModelName;
@@ -4412,6 +4420,24 @@ namespace DevMind
             return null;
         }
 
+        /// <summary>
+        /// One request's chat_template_kwargs: enable_thinking, plus reasoning_effort when there is
+        /// a word to send. Thinking on: the explicit effort, if any. Thinking off: only the model
+        /// row's ThinkingOffEffort, for a template that ignores enable_thinking:false (Muse Glimmer
+        /// would run at xhigh). In memory only - no config read per request.
+        /// </summary>
+        private JObject BuildTemplateKwargs(bool thinking)
+        {
+            string effort = thinking
+                ? _options.ReasoningEffort
+                : _options.ThinkingOffEffort
+                    ?? ModelProfiles.Find(_serverModelId, _options.ModelProfileAliases)?.ThinkingOffEffort;
+            var kwargs = new JObject { ["enable_thinking"] = thinking };
+            if (!string.IsNullOrWhiteSpace(effort))
+                kwargs["reasoning_effort"] = effort.Trim().ToLowerInvariant();
+            return kwargs;
+        }
+
        private string BuildRequestJson(string modelName, bool forceToolChoiceRequired = false, int maxTokens = 0)
         {
             // System-message normalization (single source of truth for the wire format).
@@ -4555,16 +4581,9 @@ namespace DevMind
                 //     server's own default applies. The old unconditional "medium" was a Qwen3.8
                 //     Flash-Next rule applied to every backend: qwen4-35b-a3b-ultra raises on it.
                 //     With thinking off the template never reads it, so the request stays exactly
-                //     {enable_thinking:false}.
-                var templateKwargs = new JObject
-                {
-                    ["enable_thinking"] = _options.ShowLlmThinking
-                };
-                if (_options.ShowLlmThinking && !string.IsNullOrWhiteSpace(_options.ReasoningEffort))
-                {
-                    templateKwargs["reasoning_effort"] = _options.ReasoningEffort.Trim().ToLowerInvariant();
-                }
-                request["chat_template_kwargs"] = templateKwargs;
+                //     {enable_thinking:false} - except on a model whose template has no off
+                //     switch (see BuildTemplateKwargs).
+                request["chat_template_kwargs"] = BuildTemplateKwargs(_options.ShowLlmThinking);
                 if (_options.ShowLlmThinking && ServerType == LlmServerType.Vllm)
                 {
                     request["thinking_token_budget"] = 2048;

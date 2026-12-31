@@ -71,8 +71,14 @@ namespace DevMind.McpServer
         /// <summary>H-84: the word actually sent as chat_template_kwargs.reasoning_effort -
         /// <see cref="ReasoningEffort"/> mapped through the model's <see cref="ModelProfiles"/>
         /// row (Swift sends "xhigh" for "high"; Qwen4 is the identity), or null when no effort is
-        /// sent at all. A continuation inherits the parent's.</summary>
+        /// sent at all. Thinking-on requests only; see <see cref="ThinkingOffEffort"/> for the
+        /// rest. A continuation inherits the parent's.</summary>
         public string? ReasoningEffortSent { get; init; }
+        /// <summary>The model row's <see cref="ModelProfile.ThinkingOffEffort"/>: the word sent on
+        /// this job's thinking-OFF requests when the model has no off switch, else null. Set
+        /// whatever <see cref="Think"/> is - a thinking job's compaction summary turns thinking
+        /// off too. A continuation inherits the parent's.</summary>
+        public string? ThinkingOffEffort { get; init; }
         /// <summary>H-84: the model id the server reported for this job (the /v1/models id, else
         /// /props model_alias), read by devmind_task_start's health probe - the key the profile
         /// table is looked up by. Null when the job was started inside the process (no probe ran)
@@ -792,6 +798,7 @@ namespace DevMind.McpServer
                 ShowThinking = showThinking,
                 ReasoningEffort = effort,
                 ReasoningEffortSent = sent,
+                ThinkingOffEffort = profile?.ThinkingOffEffort,
                 ServerModelId = model,
                 Backend = string.IsNullOrWhiteSpace(backend) ? "default" : backend.Trim(),
                 BackendEndpoint = string.IsNullOrWhiteSpace(backendEndpoint) ? EndpointUrl : backendEndpoint.Trim(),
@@ -894,6 +901,7 @@ namespace DevMind.McpServer
                 // [MODEL] line it composed come with it - a continuation runs on the same server
                 // and the same model, and devmind_task_continue does not probe again.
                 ReasoningEffortSent = parent.ReasoningEffortSent,
+                ThinkingOffEffort = parent.ThinkingOffEffort,
                 ServerModelId = parent.ServerModelId,
                 Backend = parent.Backend,
                 BackendEndpoint = parent.BackendEndpoint,
@@ -1213,6 +1221,7 @@ namespace DevMind.McpServer
                             // profile row), sent only while thinking is on. Null sends nothing at
                             // all, so the model's or server's own default applies.
                             ReasoningEffort = job.ReasoningEffortSent,
+                            ThinkingOffEffort = job.ThinkingOffEffort,
                             // H-58: the harness may turn thinking on for repeated test failures.
                             AutoThink = job.AutoThink,
                             // H-71: carry a thinking-budget cut-off into the next request.

@@ -39,6 +39,10 @@ namespace DevMind
         /// WIRE word for that job's effort: devmind_task_start resolves it through the model's
         /// <see cref="ModelProfiles"/> row (H-84) instead of a built-in "medium".</summary>
         public string ReasoningEffort          { get; set; } = null;
+        /// <summary>See <see cref="ILlmOptions.ThinkingOffEffort"/>.</summary>
+        public string ThinkingOffEffort { get; set; }
+        /// <summary>See <see cref="ILlmOptions.ModelProfileAliases"/>.</summary>
+        public IDictionary<string, string> ModelProfileAliases { get; set; }
         /// <summary>
         /// DISPLAY switch: whether the model's think blocks stream into the transcript.
         /// This does NOT control generation — that is <see cref="ShowLlmThinking"/>
@@ -895,7 +899,9 @@ namespace DevMind
                     // template rule applied to whatever model the job runs on (qwen4-35b-a3b-ultra
                     // raises on it); the request now carries enable_thinking only and the model's
                     // or server's own default applies. A think:false job has no effort of its own
-                    // to restore, so this is also what de-escalation puts back.
+                    // to restore, so this is also what de-escalation puts back. (Muse Glimmer:
+                    // escalation runs at its default xhigh, de-escalation returns to the
+                    // ThinkingOffEffort, which is sent only while thinking is off.)
                     _options.ReasoningEffort = null;
                     string on = $"thinking auto-enabled (repeated failures: {string.Join(", ", repeated)})";
                     _host.RecordHarnessNote(on);

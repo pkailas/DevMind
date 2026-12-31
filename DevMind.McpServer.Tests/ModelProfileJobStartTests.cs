@@ -199,6 +199,55 @@ namespace DevMind.McpServer.Tests
                 job.GetTail());
         }
 
+        // ── Muse Glimmer: no off switch, reached through an alias ────────────
+
+        private const string GlimmerAlias = "{ \"modelProfileAliases\": { \"007\": \"muse-glimmer-1.5\" } }";
+
+        [Fact]
+        public async Task Glimmer_ThinkingOff_SendsEffortLow_AndTheModelLineSaysSo()
+        {
+            WriteGlobalConfig(GlimmerAlias);
+            using var server = PointAt("007");
+            using var mgr = new AgentJobManager();
+
+            string json = await new AgentTaskTools(mgr).TaskStart("p", _dir);
+            Assert.Equal(JsonValueKind.Null, Parse(json).GetProperty("reasoning_effort").ValueKind);
+
+            var job = await WaitForDone(mgr.List().Single());
+            Assert.False(job.Think);
+            Assert.All(TemplateKwargs(server), ctk => Assert.Equal(
+                "{\"enable_thinking\":false,\"reasoning_effort\":\"low\"}",
+                ctk.ToString(Newtonsoft.Json.Formatting.None)));
+            Assert.Equal(
+                "[MODEL] 007 -> profile Muse-Glimmer-1.5; thinking cannot be turned off on this model, effort low sent",
+                ModelLine(job));
+
+            // A continuation runs on the same model, so it inherits the word.
+            int before = TemplateKwargs(server).Count;
+            AgentJob? next = mgr.Continue(job.Id, "more", maxDepth: 5, timeoutMinutes: 5, verifyBuild: false, out _);
+            await WaitForDone(next!);
+            Assert.Equal("low", next!.ThinkingOffEffort);
+            Assert.All(TemplateKwargs(server).Skip(before), ctk => Assert.Equal("low", (string?)ctk["reasoning_effort"]));
+        }
+
+        [Theory]
+        [InlineData(null, "{\"enable_thinking\":true}")]     // the model's own default (xhigh)
+        [InlineData("high", "{\"enable_thinking\":true,\"reasoning_effort\":\"high\"}")]
+        public async Task Glimmer_ThinkingOn_NeverSendsTheOffEffort_ButTheJobKeepsItForItsSummaries(
+            string? effort, string expected)
+        {
+            WriteGlobalConfig(GlimmerAlias);
+            using var server = PointAt("007");
+            using var mgr = new AgentJobManager();
+
+            await new AgentTaskTools(mgr).TaskStart("p", _dir, think: true, reasoning_effort: effort);
+
+            var job = await WaitForDone(mgr.List().Single());
+            Assert.All(TemplateKwargs(server), ctk => Assert.Equal(
+                expected, ctk.ToString(Newtonsoft.Json.Formatting.None)));
+            Assert.Equal("low", job.ThinkingOffEffort);
+        }
+
         // ── the wire mapping: Swift's template is not the identity ───────────
 
         [Fact]
