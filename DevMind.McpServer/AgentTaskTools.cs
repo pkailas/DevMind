@@ -171,23 +171,28 @@ namespace DevMind.McpServer
         /// "default" backend (jobs started with no backends block) is exempt: it
         /// ALWAYS continues on its stored endpoint, even after a "backends" block
         /// is added — even if a backend literally named "default" is now defined,
-        /// the stored endpoint still wins. Returns true when the continue may
-        /// proceed; false with an error naming the missing backend.</summary>
+        /// the stored endpoint still wins. A NAMED backend must still be a usable
+        /// entry (one with an endpoint): an entry that was removed, blanked, or a
+        /// "backends" block that was deleted or has no usable entries all refuse,
+        /// naming the backend. Returns true when the continue may proceed; false
+        /// with an error naming the backend.</summary>
         internal static bool ResolveInheritedBackend(string backend, DevMind.TuiConfig config, out string? error)
         {
             error = null;
             if (string.Equals(backend, "default", StringComparison.OrdinalIgnoreCase))
                 return true;
-            if (config?.Backends is { Count: > 0 })
-            {
-                if (config.Backends.TryGetValue(backend, out var cfg)
-                    && !string.IsNullOrWhiteSpace(cfg.Endpoint))
-                    return true;
-                error = $"backend '{backend}' was removed from devmind.json \"backends\" — configured backends: " +
-                        string.Join(", ", config.Backends.Keys) + ". Start a fresh task on a configured backend.";
-                return false;
-            }
-            return true;
+            if (config?.Backends != null && config.Backends.TryGetValue(backend, out var cfg)
+                && !string.IsNullOrWhiteSpace(cfg.Endpoint))
+                return true;
+            bool stillListed = config?.BackendsRaw != null
+                && config.BackendsRaw.Any(kv => string.Equals(kv.Key.Trim(), backend, StringComparison.OrdinalIgnoreCase));
+            string configured = config?.Backends is { Count: > 0 }
+                ? string.Join(", ", config.Backends.Keys) : "(none)";
+            error = (stillListed
+                    ? $"backend '{backend}' is no longer usable in devmind.json \"backends\" (it needs an \"endpoint\")"
+                    : $"backend '{backend}' was removed from devmind.json \"backends\"")
+                + $" — configured backends: {configured}. Start a fresh task on a configured backend.";
+            return false;
         }
 
         /// <summary>

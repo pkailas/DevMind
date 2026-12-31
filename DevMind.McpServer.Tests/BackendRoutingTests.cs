@@ -389,6 +389,44 @@ namespace DevMind.McpServer.Tests
             Assert.Contains("removed", error);
         }
 
+        [Fact]
+        public async Task Continuation_AfterBackendBlanked_RefusesSayingNotUsable()
+        {
+            using var qwen = new ThinkTokenLlmServer(Qwen4Id);
+            using var swift = new ThinkTokenLlmServer(SwiftId);
+            WriteConfig(TwoBackendConfig(qwen, swift));
+            using var mgr = new AgentJobManager();
+            var tools = new AgentTaskTools(mgr);
+
+            // Start on "strata", then blank its endpoint (the only entry left unusable,
+            // so the parsed Backends is null and only the raw block still lists it).
+            await tools.TaskStart("p", _dir, backend: "strata");
+            var parentJob = await WaitForDone(mgr.List().First(j => j.Backend == "strata"));
+            WriteConfig("{ \"backends\": { \"strata\": { \"endpoint\": \"\" } } }");
+            int before = swift.ChatBodies.Count;
+            string error = ErrorOf(await tools.TaskContinue(parentJob.Id));
+            Assert.Contains("backend 'strata'", error);
+            Assert.Contains("no longer usable", error);
+            Assert.Equal(before, swift.ChatBodies.Count);   // the continue never reached the stored endpoint
+        }
+
+        [Fact]
+        public async Task Continuation_AfterBackendsBlockDeleted_RefusesNamingIt()
+        {
+            using var qwen = new ThinkTokenLlmServer(Qwen4Id);
+            using var swift = new ThinkTokenLlmServer(SwiftId);
+            WriteConfig(TwoBackendConfig(qwen, swift));
+            using var mgr = new AgentJobManager();
+            var tools = new AgentTaskTools(mgr);
+
+            await tools.TaskStart("p", _dir, backend: "strata");
+            var parentJob = await WaitForDone(mgr.List().First(j => j.Backend == "strata"));
+            WriteConfig("{ }");
+            string error = ErrorOf(await tools.TaskContinue(parentJob.Id));
+            Assert.Contains("backend 'strata'", error);
+            Assert.Contains("removed", error);
+        }
+
         // ── status / result / list carry backend + endpoint ──────────────────
 
         [Fact]
