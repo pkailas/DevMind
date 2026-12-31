@@ -1164,6 +1164,14 @@ namespace DevMind
         /// </summary>
         public void DrainPatchBackups() => _host.DrainPatchBackups();
 
+        /// <summary>
+        /// Shuts down this session's language servers without ending the session:
+        /// a continuation restarts them lazily on the next LSP tool call. Called
+        /// when a job ends but its session is retained for continuation, so idle
+        /// servers do not sit running for the 60-minute retention.
+        /// </summary>
+        public void ShutdownLanguageServers() => _host.ShutdownLanguageServers();
+
         public void Dispose()
         {
             if (_disposed) return;
@@ -1175,6 +1183,7 @@ namespace DevMind
                 _turnTranscriptWriter = null;
             }
             try { _host.DrainPatchBackups(); } catch { /* the drain never throws; belt and suspenders on a disposal path */ }
+            try { _host.Dispose(); } catch { /* disposal must never throw */ }
             _llmClient.Dispose();
         }
 

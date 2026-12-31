@@ -76,6 +76,12 @@ namespace DevMind.McpServer.Tests
         private AgentJob StartJob(AgentJobManager mgr, string prompt = "p") =>
             mgr.Start(prompt, _workDir, 10, 10, allowCommit: false, verifyBuild: false);
 
+        private AgentJob StartJobIn(AgentJobManager mgr, string dir, string prompt = "p")
+        {
+            Directory.CreateDirectory(dir);
+            return mgr.Start(prompt, dir, 10, 10, allowCommit: false, verifyBuild: false);
+        }
+
         /// <summary>A fake model server: the requests whose number is in <paramref name="gated"/>
         /// wait for <paramref name="gate"/>; every request answers task_done.</summary>
         private static ScriptedLlmServer TaskDoneServer(Task gate, params int[] gated) =>
@@ -106,8 +112,12 @@ namespace DevMind.McpServer.Tests
 
             using var mgr1 = NewManager(LockPath("one"));
             using var mgr2 = NewManager(LockPath("two"));
+            // Different trees: default jobs now take a directory lock too, so
+            // two jobs in the SAME tree would block on it even with separate
+            // slot paths. Separate trees keep this test about slot-path
+            // independence alone.
             var a = StartJob(mgr1);
-            var b = StartJob(mgr2);
+            var b = StartJobIn(mgr2, Path.Combine(Path.GetDirectoryName(_tasksDir)!, "work2"));
 
             // Both reach Running while the first requests are still parked at the model.
             await WaitUntil(() => a.State == AgentJobState.Running && b.State == AgentJobState.Running);

@@ -90,15 +90,43 @@ namespace DevMind
             return (LanguageServerRouter.IsEnabled(), languages);
         }
 
+        /// <summary>
+        /// Shuts down the language servers without ending the service: the router
+        /// is disposed (its hosts stop their child processes) and reset to null,
+        /// so the next tool call lazily creates a fresh router on demand. Used
+        /// when a job ends but its session is retained for continuation — the
+        /// servers go idle between jobs instead of sitting running for up to
+        /// the 60-minute session retention. Safe when never started (router is
+        /// null) and idempotent. A request in flight at shutdown fails through
+        /// the reader-exit path and surfaces as a tool error, not a hang.
+        /// </summary>
+        public void ShutdownLanguageServers()
+        {
+            LanguageServerRouter router;
+            lock (_gate)
+            {
+                router = _router;
+                _router = null;
+            }
+            // Dispose outside _gate: a host's shutdown can wait seconds for its
+            // child process; holding the gate would stall every other call.
+            router?.Dispose();
+        }
+
         public void Dispose()
         {
+            LanguageServerRouter router;
             lock (_gate)
             {
                 if (_disposed) return;
                 _disposed = true;
-                _router?.Dispose();
+                router = _router;
                 _router = null;
             }
+            // Dispose outside _gate (see ShutdownLanguageServers): the shutdown
+            // wait must not hold the gate. Idempotent and safe when never
+            // started; after this, GetRouter throws ObjectDisposedException.
+            router?.Dispose();
         }
 
         // ── Private helpers ───────────────────────────────────────────────────────

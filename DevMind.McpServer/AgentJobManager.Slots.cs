@@ -2,11 +2,29 @@
 // Copyright (c) iOnline Consulting LLC. All rights reserved.
 //
 // Per-backend slot acquisition (part 2). A job on a named backend first takes
-// the working-directory lock, then a backend slot. Order is always
-// directory -> slot, and release is slot first, then directory, at the very
-// end of the job. "default" keeps the single legacy lock with no directory
-// lock. A job waiting on a directory holds neither a slot nor a slot ticket,
-// so it never blocks jobs behind it.
+// the working-directory lock, then a backend slot (directory -> slot). A
+// "default" job takes the single legacy slot FIRST, then the working-directory
+// lock (slot -> directory): the two orders are deliberately different, and
+// both release slot first, then directory, at the very end of the job.
+//
+// Why the two orders cannot deadlock. The only locks are the legacy slot,
+// per-backend slot files, and per-directory locks. A named job holding a
+// directory waits only for its OWN backend's slots — it never waits for the
+// legacy slot, and the legacy slot is held only by default jobs. A default
+// job holding the legacy slot waits only for the directory lock — it never
+// waits for a backend slot. So a cycle would need a named job waiting on a
+// default job's slot while a default job waits on that named job's directory;
+// the named job waits only on its own backend's slots, never on the legacy
+// slot, so no such cycle exists. A default job waiting for the directory
+// reports working_dir_busy (its legacy slot is held, but no other job can
+// be waiting on a backend slot it holds — it holds none).
+//
+// On installs with no "backends" block every job is default and the
+// directory lock is always free (the legacy slot serializes them first),
+// so queue order is exactly today's. A job waiting on a directory holds
+// neither a backend slot nor a slot ticket, so it never blocks jobs behind
+// it; a default job waiting on the directory holds the legacy slot, which
+// only other default jobs wait on.
 
 using System;
 using System.Threading;
@@ -90,13 +108,28 @@ namespace DevMind.McpServer
                 ct).ConfigureAwait(false);
         }
 
-        /// <summary>Acquire directory then slot (named backend) or the single
-        /// legacy lock (default). Returns both handles.</summary>
+        /// <summary>Acquire the locks for <paramref name="job"/>: directory then
+        /// slot (named backend), or legacy slot then directory (default — see
+        /// the header for why the orders cannot deadlock). On any failure the
+        /// lock already taken is released before the exception propagates, so
+        /// a cancelled waiter never leaks a lock. Returns both handles.</summary>
         private async Task<(MachineJobSlot slot, MachineJobSlot? dirLock)> AcquireLocksAsync(AgentJob job)
         {
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(job.Cts.Token, _shutdownCts.Token);
             if (IsDefaultBackend(job.Backend))
-                return (await AcquireMachineSlotAsync(job).ConfigureAwait(false), null);
+            {
+                var slot = await AcquireMachineSlotAsync(job).ConfigureAwait(false);
+                try
+                {
+                    var directoryLock = await AcquireDirectoryLockAsync(job, linked.Token).ConfigureAwait(false);
+                    return (slot, directoryLock);
+                }
+                catch
+                {
+                    slot.Dispose();
+                    throw;
+                }
+            }
 
             var dirLock = await AcquireDirectoryLockAsync(job, linked.Token).ConfigureAwait(false);
             try
