@@ -249,7 +249,7 @@ namespace DevMind.McpServer.Tests
         public async Task ContinuationTakesAnotherFreeSlot_WhenPreferredBusy()
         {
             var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            using var server = GatedServer(gate.Task, 1, 2, 3, 4);
+            using var server = GatedServer(gate.Task, 1);
             WriteConfig(ConfigWithSlots(server.BaseUrl, 2));
             using var mgr = NewManager();
             var tools = new AgentTaskTools(mgr);
@@ -263,29 +263,30 @@ namespace DevMind.McpServer.Tests
             await WaitForDone(parent);
             await WaitForDone(mgr.List().Last());
 
-            // A blocker takes slot 1 (it prefers 0 first, so start two: the
-            // first takes 0, the second takes 1 — both slots held). The first
-            // gate was already released, so use a second gate for posts 3/4.
-            var blockerGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            using var blockerServer = GatedServer(blockerGate.Task, 1, 2);
-            WriteConfig(ConfigWithSlots(blockerServer.BaseUrl, 2));
-            await tools.TaskStart("b0", GitDir("c"), backend: "007");
-            await tools.TaskStart("b1", GitDir("d"), backend: "007");
-            var blockers = mgr.List().Take(2);
-            await WaitUntil(() => blockers.All(j => j.SlotIndex != null));
-            Assert.Equal(new[] { 0, 1 }, blockers.Select(j => j.SlotIndex!.Value).OrderBy(x => x).ToArray());
+            // Hold ONLY the preferred slot (1) with a foreign holder; slot 0 stays
+            // free. A continuation must start at once on slot 0 — not queue.
+            string slot1Path = BackendSlots.SlotLockPathFor(mgr.SlotLockPath, "007", 1);
+            using var foreign = MachineJobSlot.TryAcquire(slot1Path, new JobSlotOwner
+            {
+                JobId = "foreign-holder", Pid = Environment.ProcessId,
+                ProcessStartUtc = JobProcess.OwnStartUtc, WorkingDir = GitDir("foreign"),
+            });
+            Assert.NotNull(foreign);
+            Assert.Null(MachineJobSlot.TryAcquire(slot1Path, new JobSlotOwner { JobId = "probe", Pid = Environment.ProcessId }));
 
-            // Continue while the parent's preferred slot (1) is busy: it queues,
-            // then takes any free slot when one frees.
             string contJson = await tools.TaskContinue(parent.Id, "more");
             Assert.Contains(parent.Id, contJson);
             var cont = mgr.List().First();
-            await WaitUntil(() => cont.WaitingFor != null);
-            Assert.Equal(AgentJobState.Queued, cont.State);
-            blockerGate.SetResult();
-            foreach (var b in blockers) await WaitForDone(b);
+            // Starts at once on the free slot 0 — SlotIndex appears while slot 1
+            // is still held by the foreign holder, and it never queued.
+            await WaitUntil(() => cont.SlotIndex != null);
+            Assert.Equal(0, cont.SlotIndex!.Value);
+            Assert.Null(cont.WaitingFor);
+            Assert.Null(MachineJobSlot.TryAcquire(slot1Path, new JobSlotOwner { JobId = "probe", Pid = Environment.ProcessId })); // slot 1 still held
             await WaitForDone(cont);
-            Assert.NotNull(cont.SlotIndex);
+            Assert.Equal(0, cont.SlotIndex!.Value);
+            // The wire sent id_slot 0 for the continuation's posts.
+            Assert.All(server.Bodies.Skip(2), b => Assert.Equal(0, IdSlotOf(b)));
         }
 
         // ── matrix: crash/cancel isolation ──────────────────────────────────
@@ -339,45 +340,61 @@ namespace DevMind.McpServer.Tests
         [Fact]
         public async Task UnusableSlotLockPath_JobStillRunsWithTranscriptNote()
         {
-            using var server = GatedServer(Task.CompletedTask);
+            // Mirror image of the directory-lock test: ONLY a slot lock path is
+            // unusable (a directory at the slot path), while the directory lock
+            // works. The job must run, the note must name the slot path, and the
+            // directory lock must be really held during the run.
+            var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var server = GatedServer(gate.Task, 1);
             WriteConfig(ConfigWithSlots(server.BaseUrl, 2));
-            var mgr = new AgentJobManager
-            {
-                SlotLockPath = Path.Combine(_lockDir, "base.lock"),
-                SlotPollInterval = TimeSpan.FromMilliseconds(50),
-            };
-            // Make the slot files unusable: occupy the directory with a read-only
-            // file at the slot path is not enough — instead point SlotLockPath
-            // at a path whose parent is a file, so CreateDirectory fails.
-            string badDir = Path.Combine(_lockDir, "bad.lock");
-            File.WriteAllText(badDir, "x");
-            mgr.SlotLockPath = Path.Combine(badDir, "base.lock");
+            using var mgr = NewManager();
             var tools = new AgentTaskTools(mgr);
-            await tools.TaskStart("p", GitDir("w"), backend: "007");
+            string tree = GitDir("w");
+            string slotPath = BackendSlots.SlotLockPathFor(mgr.SlotLockPath, "007", 0);
+            Directory.CreateDirectory(slotPath); // a directory at the slot lock path
+            await tools.TaskStart("p", tree, backend: "007");
             var job = mgr.List().First();
+            await WaitUntil(() => job.State == AgentJobState.Running);
+            // The directory lock is really held while the job runs.
+            string dirLockPath = BackendSlots.DirectoryLockPath(mgr.SlotLockPath, BackendSlots.DirectoryKey(tree));
+            Assert.Null(MachineJobSlot.TryAcquire(dirLockPath, new JobSlotOwner { JobId = "probe", Pid = Environment.ProcessId }));
+            gate.SetResult();
             await WaitForDone(job);
-            Assert.Contains("unusable", job.GetTail(), StringComparison.OrdinalIgnoreCase);
-            mgr.Dispose();
+            string tail = job.GetTail();
+            Assert.Contains("unusable", tail, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains(slotPath, tail);
+            Assert.DoesNotContain(dirLockPath, tail);
         }
 
         [Fact]
         public async Task UnusableDirectoryLockPath_JobStillRunsWithTranscriptNote()
         {
-            using var server = GatedServer(Task.CompletedTask);
+            // ONLY the directory lock is unusable (a directory at the exact
+            // job-slot.dir.<hash>.lock path), while the slot lock works. The job
+            // must run, the note must name the dir lock path, and the slot must
+            // be really held during the run.
+            var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var server = GatedServer(gate.Task, 1);
             WriteConfig(ConfigWithSlots(server.BaseUrl, 2));
-            string badDir = Path.Combine(_lockDir, "bad.lock");
-            File.WriteAllText(badDir, "x");
-            var mgr = new AgentJobManager
-            {
-                SlotLockPath = Path.Combine(badDir, "base.lock"),
-                SlotPollInterval = TimeSpan.FromMilliseconds(50),
-            };
+            using var mgr = NewManager();
             var tools = new AgentTaskTools(mgr);
-            await tools.TaskStart("p", GitDir("w"), backend: "007");
+            string tree = GitDir("w");
+            string dirLockPath = BackendSlots.DirectoryLockPath(mgr.SlotLockPath, BackendSlots.DirectoryKey(tree));
+            Directory.CreateDirectory(dirLockPath); // a directory at the dir lock path
+            await tools.TaskStart("p", tree, backend: "007");
             var job = mgr.List().First();
+            await WaitUntil(() => job.State == AgentJobState.Running);
+            // The slot lock is really held while the job runs.
+            string slotPath = BackendSlots.SlotLockPathFor(mgr.SlotLockPath, "007", 0);
+            Assert.NotNull(job.SlotIndex);
+            Assert.Null(MachineJobSlot.TryAcquire(BackendSlots.SlotLockPathFor(mgr.SlotLockPath, "007", job.SlotIndex!.Value),
+                new JobSlotOwner { JobId = "probe", Pid = Environment.ProcessId }));
+            gate.SetResult();
             await WaitForDone(job);
-            Assert.Contains("unusable", job.GetTail(), StringComparison.OrdinalIgnoreCase);
-            mgr.Dispose();
+            string tail = job.GetTail();
+            Assert.Contains("unusable", tail, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains(dirLockPath, tail);
+            Assert.DoesNotContain(slotPath, tail);
         }
 
         // ── item 7: directory wait line wording ─────────────────────────────
