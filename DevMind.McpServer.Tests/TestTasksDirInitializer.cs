@@ -38,7 +38,15 @@ namespace DevMind.McpServer.Tests
             Directory.CreateDirectory(dir);
             Environment.SetEnvironmentVariable("DEVMIND_TASKS_DIR", dir);
 
+            // The operator's real devmind.json (%APPDATA%\devmind) must never reach a test: once
+            // it had a "backends" block (Dec 31 2026), TaskStart tests that only set
+            // DEVMIND_ENDPOINT sent their jobs to the live model server instead of the stub.
+            string global = Path.Combine(dir, "global");
+            Directory.CreateDirectory(global);
+            Environment.SetEnvironmentVariable("DEVMIND_GLOBAL_DIR", global);
+
             // H-74: the machine-wide job slot. Never the operator's real
+
             // %LOCALAPPDATA%\devmind\job-slot.lock — a test job would queue behind a live
             // delegated job (or block one). Each manager gets its OWN slot by default, so a
             // job one test leaves running can never park the next test's job; the H-74

@@ -45,6 +45,7 @@ namespace DevMind
             new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         private LspClient _client;
+        private LspClient _startingClient;
         private bool _initialized;
         private bool _disposed;
 
@@ -316,6 +317,11 @@ namespace DevMind
             {
                 _client?.Dispose();
                 _client = null;
+                // A start still in progress has a local client not yet assigned
+                // to _client; dispose it too, so a host Dispose mid-start
+                // cannot leave the child process running.
+                _startingClient?.Dispose();
+                _startingClient = null;
                 _initialized = false;
                 _openDocuments.Clear();
             }
@@ -467,6 +473,25 @@ namespace DevMind
             process.BeginErrorReadLine();
 
             var client = new LspClient(process);
+            lock (_gate) _startingClient = client;
+            try
+            {
+                await StartAndInitializeCoreAsync(client, cancellationToken).ConfigureAwait(false);
+            }
+            catch
+            {
+                // initialize / project load cancelled or threw: the local client
+                // was never assigned to _client, so dispose it here or the
+                // child process stays running.
+                try { client.Dispose(); } catch { /* best effort */ }
+                lock (_gate) _startingClient = null;
+                throw;
+            }
+            lock (_gate) _startingClient = null;
+        }
+
+        private async Task StartAndInitializeCoreAsync(LspClient client, CancellationToken cancellationToken)
+        {
             string rootUri = PathToFileUri(_workingDirectory);
 
             var initParams = new JObject
@@ -573,11 +598,21 @@ namespace DevMind
 
             lock (_gate)
             {
+                // Host disposed while the start was in progress: Dispose already
+                // disposed this client via _startingClient; do not resurrect it
+                // as _client, or the process survives the dispose.
+                if (_disposed)
+                {
+                    client.Dispose();
+                    _startingClient = null;
+                    return;
+                }
                 _client = client;
                 _initialized = true;
                 _readiness = initialReadiness;
             }
         }
+
 
         /// <summary>
         /// Timeout (ms) to await projectInitializationComplete before serving DEGRADED.

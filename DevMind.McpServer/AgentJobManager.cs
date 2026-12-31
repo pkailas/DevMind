@@ -1431,11 +1431,13 @@ namespace DevMind.McpServer
                     // permanently. The backups play no part in a continuation: the stack is
                     // write-only, with no path that restores a file from one.
                     try { job.Session?.DrainPatchBackups(); } catch { /* never kill the worker */ }
+                    // _onJobFinished (MCP file-cache invalidation) runs BEFORE the
+                    // language-server stop: stopping a server can take seconds,
+                    // and the cache invalidation should not be late by that time.
+                    try { _onJobFinished(); } catch { /* never kill the worker */ }
                     // Language servers stop with the job but the session stays
                     // usable: a continuation restarts them lazily on demand.
                     try { job.Session?.ShutdownLanguageServers(); } catch { /* never kill the worker */ }
-
-                    try { _onJobFinished(); } catch { /* never kill the worker */ }
 
                     // Last — the result and state file are on disk before the next job,
                     // here or in another process, can start. Slot first, then directory.

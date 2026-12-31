@@ -23,6 +23,8 @@
     <ProjectReference Include="..\DevMind.McpServer\DevMind.McpServer.csproj" />
     <!-- Read-side golden cases, shared with Core.Tests and the other adapter test project. -->
     <Compile Include="..\DevMind.Core.Tests\Shared\ReadToolGolden.cs" Link="Shared\ReadToolGolden.cs" />
+    <!-- Fake language server published at test time, shared with Core.Tests. -->
+    <Compile Include="..\DevMind.Core.Tests\Shared\FakeLspServer.cs" Link="Shared\FakeLspServer.cs" />
   </ItemGroup>
 
   <ItemGroup>

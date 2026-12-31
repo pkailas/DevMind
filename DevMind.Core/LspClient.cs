@@ -68,6 +68,8 @@ namespace DevMind
         private int _nextId = 1;
         private readonly Task _readerTask;
         private bool _disposed;
+        private bool _disposing;
+        private readonly object _disposeLock = new object();
 
         public LspClient(Process process)
         {
@@ -193,16 +195,28 @@ namespace DevMind
             return ParseDiagnostics(items);
         }
 
-        public async Task<JToken> RequestAsync(
+        public Task<JToken> RequestAsync(
             string method,
             JObject parameters,
             CancellationToken cancellationToken = default,
             int timeoutMs = 30_000)
+            => RequestCoreAsync(method, parameters, cancellationToken, timeoutMs, refuseWhenDisposing: true);
+
+        private async Task<JToken> RequestCoreAsync(
+            string method,
+            JObject parameters,
+            CancellationToken cancellationToken,
+            int timeoutMs,
+            bool refuseWhenDisposing)
         {
+            if (refuseWhenDisposing && _disposing)
+                throw new InvalidOperationException("LSP client is disposing; new requests are refused.");
             int id;
             TaskCompletionSource<JToken> tcs;
             lock (_pendingLock)
             {
+                if (refuseWhenDisposing && _disposing)
+                    throw new InvalidOperationException("LSP client is disposing; new requests are refused.");
                 id = _nextId++;
                 tcs = new TaskCompletionSource<JToken>(TaskCreationOptions.RunContinuationsAsynchronously);
                 _pending[id] = tcs;
@@ -248,30 +262,55 @@ namespace DevMind
 
         public void Dispose()
         {
-            if (_disposed) return;
-            _disposed = true;
-
-            try
+            // Hold _disposeLock for the whole shutdown: a concurrent second
+            // Dispose blocks until the first finishes, then returns without
+            // redoing the shutdown — idempotent and never throws.
+            lock (_disposeLock)
             {
-                if (!_process.HasExited)
+                if (_disposed) return;
+                _disposing = true;
+
+                // Fail pending requests promptly: the reader keeps running below
+                // so the shutdown reply can be read, but anything already in
+                // flight should not wait for that reply.
+                lock (_pendingLock)
                 {
-                    try
-                    {
-                        RequestAsync("shutdown", new JObject(), CancellationToken.None, 2000)
-                            .GetAwaiter().GetResult();
-                        Notify("exit", null);
-                    }
-                    catch { /* best effort */ }
-
-                    if (!_process.WaitForExit(3000))
-                        KillProcessTree(_process);
+                    foreach (var tcs in _pending.Values)
+                        tcs.TrySetException(new IOException("LSP client is disposing."));
+                    _pending.Clear();
                 }
-            }
-            catch { }
 
-            try { _stdin.Dispose(); } catch { }
-            try { _stdout.Dispose(); } catch { }
-            try { _process.Dispose(); } catch { }
+                // Keep the read loop alive until the shutdown reply (or its
+                // timeout) has been read, so the reply is not lost to a reader
+                // that quit first. New requests are refused via _disposing.
+                try
+                {
+                    if (!_process.HasExited)
+                    {
+                        try
+                        {
+                            RequestCoreAsync("shutdown", new JObject(), CancellationToken.None, 2000, refuseWhenDisposing: false)
+                                .GetAwaiter().GetResult();
+                        }
+                        catch { /* best effort */ }
+
+                        try { Notify("exit", null); } catch { /* best effort */ }
+                        // End of input: Roslyn's server stays up after "exit" until its stdin closes.
+                        try { _stdin.Dispose(); } catch { /* best effort */ }
+
+
+                        if (!_process.WaitForExit(3000))
+                            KillProcessTree(_process);
+                    }
+                }
+                catch { }
+
+                _disposed = true;
+
+                try { _stdin.Dispose(); } catch { }
+                try { _stdout.Dispose(); } catch { }
+                try { _process.Dispose(); } catch { }
+            }
         }
 
         private void WriteMessage(JObject payload)
@@ -292,7 +331,7 @@ namespace DevMind
         {
             try
             {
-                while (!_disposed && !_process.HasExited)
+                while (!_process.HasExited)
                 {
                     var message = await ReadMessageAsync().ConfigureAwait(false);
                     if (message == null) break;

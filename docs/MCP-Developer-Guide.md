@@ -14,7 +14,7 @@ one-way; nothing in Core knows MCP exists.
 | `McpServices.cs` | Shared service container for the tool classes (working directory, file cache, shell runner, LSP router, …). |
 | `DevMindTools.cs` | The granular tool surface (~40 tools): files, search, LSP, shell, build/test, memory, library/RAG, db, clipboard, network. |
 | `AgentTaskTools.cs` | The headless-agent job tools: `devmind_task_start` / `status` / `result` / `list` / `continue` / `cancel`. |
-| `AgentJobManager.cs` | The job queue and lifecycle: one-at-a-time execution (machine-wide, via `MachineJobSlot`), state tracking, transcript persistence, result retention. |
+| `AgentJobManager.cs` | The job queue and lifecycle: per-backend-slot execution (the legacy machine-wide `MachineJobSlot` when no `backends` block is configured; per-backend `slots` lock files otherwise), state tracking, transcript persistence, result retention. |
 | `MachineJobSlot.cs` | H-74: the machine-wide job slot (an exclusive handle on `%LOCALAPPDATA%\devmind\job-slot.lock`) and the ticket files that order waiters FIFO across server processes. |
 | `JobStateFiles.cs` | H-74: per-job `<job_id>.state.json` in the tasks folder, so every server process can see every job. |
 
@@ -71,7 +71,7 @@ the job pattern in `AgentTaskTools` / `AgentJobManager`:
 
 - `devmind_task_start` validates the prompt and absolute `working_dir`,
   **health-probes the model server** (fail fast beats a queued job dying
-  minutes later), clamps `max_depth` (default 40, 1–100) and `timeout_minutes`
+  minutes later), clamps `max_depth` (default 40, 1–200) and `timeout_minutes`
   (default 10, 1–240; a STALL window since H-37 — the job runner's watchdog cancels the
   agent turn only after that long with no progress, never on wall-clock time), and enqueues. Returns `job_id` + queue position.
 - Jobs execute **one at a time per backend slot** — single GPU; a queue beats
@@ -81,8 +81,9 @@ the job pattern in `AgentTaskTools` / `AgentJobManager`:
   McpServer processes, one per conversation, and they all share the same lock
   files. With no `backends` block in devmind.json every job uses the implicit
   `default` backend and the single legacy machine-wide slot; with `backends`,
-  each backend owns `slots` lock files (default 1, cap 16, never above the
-  server's own `-np`) and up to that many jobs run at once on it.
+  each backend owns `slots` lock files (default 1, cap 16) and up to that
+  many jobs run at once on it. Keeping `slots` no higher than the server's
+  own `-np` is advice, not enforced — DevMind accepts any value up to 16.
   - The slot is an exclusive handle on `%LOCALAPPDATA%\devmind\job-slot.lock`
     (`DEVMIND_JOB_SLOT_LOCK` overrides the path): opened ReadWrite with
     `FileShare.Read`, so any second ReadWrite open fails with a sharing violation.
@@ -104,8 +105,10 @@ the job pattern in `AgentTaskTools` / `AgentJobManager`:
   - A waiting job stays `queued`; it polls every 2 s, and `devmind_task_status`
     shows `queue_position` plus `waiting_for` {reason, job_id, pid, since,
     other_process, ahead}. The stall watchdog only runs during the agent turn, so
-    waiting never counts against `timeout_minutes`. `devmind_task_cancel` ends the
-    wait without the slot ever being taken.
+    waiting never counts against `timeout_minutes`. A `default` job waiting
+    for a directory still holds the legacy slot, and gives it back on cancel
+    (`AcquireLocksAsync` disposes the slot when the directory wait fails).
+    `devmind_task_cancel` ends the wait without the slot ever being taken.
   - Fairness: FIFO by queue time across processes. The waiter at the head of each
     process's queue holds a ticket file in `job-slot.lock.tickets\`
     (`<queued ticks>-<pid>-<job id>.ticket`, opened `DeleteOnClose`, so a dead
