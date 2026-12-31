@@ -60,6 +60,10 @@ namespace DevMind.McpServer.Tests
         /// <summary>Bodies of the chat POSTs received (lock the list to read it).</summary>
         public List<string> ChatBodies { get; } = new();
 
+        /// <summary>Every request received: method, path and the Authorization header
+        /// (null when absent). Lock the list to read it.</summary>
+        public List<(string Method, string Path, string? Authorization)> Requests { get; } = new();
+
         private readonly string _modelId;
 
         public ThinkTokenLlmServer(string? modelId = DefaultModelId)
@@ -114,7 +118,9 @@ namespace DevMind.McpServer.Tests
                 {
                     var request = await ReadRequestAsync(stream);
                     if (request == null) continue;
-                    var (method, path, body) = request.Value;
+                    var (method, path, body, authorization) = request.Value;
+                    lock (Requests) Requests.Add((method, path, authorization));
+
 
                     byte[] payload;
                     string contentType;
@@ -162,7 +168,7 @@ namespace DevMind.McpServer.Tests
         // Reads headers byte-by-byte until blank line; reads exactly Content-Length
         // bytes of body (avoids ReadToEnd hanging on keep-alive). Same pattern as
         // NoExecuteInheritanceTests.FakeLlmServer.
-        private static async Task<(string method, string path, string body)?> ReadRequestAsync(NetworkStream stream)
+        private static async Task<(string method, string path, string body, string? authorization)?> ReadRequestAsync(NetworkStream stream)
         {
             var headerBuf = new MemoryStream();
             var one = new byte[1];
@@ -186,10 +192,13 @@ namespace DevMind.McpServer.Tests
             string method = requestLine[0];
             string path = requestLine.Length > 1 ? requestLine[1] : "";
             int contentLength = 0;
+            string? authorization = null;
             foreach (string line in headerLines)
             {
                 if (line.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase))
                     contentLength = int.Parse(line.Substring(15).Trim());
+                else if (line.StartsWith("Authorization:", StringComparison.OrdinalIgnoreCase))
+                    authorization = line.Substring(14).Trim();
             }
 
             string body = string.Empty;
@@ -206,7 +215,7 @@ namespace DevMind.McpServer.Tests
                 body = Encoding.UTF8.GetString(bodyBuf, 0, offset);
             }
 
-            return (method, path, body);
+            return (method, path, body, authorization);
         }
 
         public void Dispose()

@@ -90,12 +90,22 @@ namespace DevMind.McpServer
         /// fallback), <c>DEVMIND_API_KEY</c> — and a <c>backend</c> argument is refused
         /// ("no backends configured"). With "backends" present: an argument must name
         /// one (case-insensitive); without one, <c>defaultBackend</c> must name one —
-        /// missing/unknown refuses, listing the configured names. Pure, for tests.
+        /// missing/unknown refuses, listing the configured names. A "backends" block with
+        /// entries but none usable (no endpoint) refuses too, listing the skipped names —
+        /// never a silent fall back to the legacy endpoint. Pure, for tests.
         /// </summary>
         internal static ResolvedBackend? ResolveBackend(string? requested, DevMind.TuiConfig config, out string? error)
         {
             error = null;
             bool hasBackends = config?.Backends is { Count: > 0 };
+            if (!hasBackends && config?.BackendsRaw is { Count: > 0 } raw)
+            {
+                // A declared block whose entries were all dropped is a broken config, not
+                // "no backends": falling back to DEVMIND_ENDPOINT would hide the mistake.
+                error = "devmind.json \"backends\" has no usable entries (each needs an \"endpoint\") — skipped: " +
+                        string.Join(", ", raw.Select(p => p.Key.Trim())) + ".";
+                return null;
+            }
             if (!hasBackends)
             {
                 if (!string.IsNullOrWhiteSpace(requested))
@@ -318,7 +328,7 @@ namespace DevMind.McpServer
                 // probes the CHOSEN backend's endpoint, so the profile lookup runs against
                 // that backend's model id.
                 (string? health, string? modelId) = await ProbeModelServerAsync(
-                    resolvedBackend.Endpoint, resolvedBackend.Name, cancellationToken).ConfigureAwait(false);
+                    resolvedBackend.Endpoint, resolvedBackend.Name, resolvedBackend.ApiKey, cancellationToken).ConfigureAwait(false);
                 if (health != null)
                     return Err(health);
 
@@ -444,7 +454,7 @@ namespace DevMind.McpServer
                 // started, and the conversation runs on the same server and the same model.
                 // The probe targets the parent's STORED endpoint.
                 (string? health, _) = await ProbeModelServerAsync(
-                    parent.BackendEndpoint, parent.Backend, cancellationToken, resolveModelId: false).ConfigureAwait(false);
+                    parent.BackendEndpoint, parent.Backend, parent.BackendApiKey, cancellationToken, resolveModelId: false).ConfigureAwait(false);
                 if (health != null)
                     return Err(health);
 
@@ -921,8 +931,10 @@ namespace DevMind.McpServer
         /// <param name="ct">The tool call's cancellation token.</param>
         /// <param name="resolveModelId">False for a continuation, which inherits the parent's
         /// model id and must not pay for a second read.</param>
+        /// <param name="apiKey">The backend's key, sent as <c>Authorization: Bearer</c> per request
+        /// when non-empty (never on the shared client, never in an error message).</param>
         private async Task<(string? Error, string? ModelId)> ProbeModelServerAsync(
-            string endpoint, string backend, CancellationToken ct, bool resolveModelId = true)
+            string endpoint, string backend, string? apiKey, CancellationToken ct, bool resolveModelId = true)
         {
             string root = endpoint.TrimEnd('/');
             string url = root.EndsWith("/v1", StringComparison.OrdinalIgnoreCase)
@@ -931,7 +943,8 @@ namespace DevMind.McpServer
             string? modelId = null;
             try
             {
-                using var response = await _http.GetAsync(url, ct).ConfigureAwait(false);
+                using var request = ProbeRequest(url, apiKey);
+                using var response = await _http.SendAsync(request, ct).ConfigureAwait(false);
                 if (!response.IsSuccessStatusCode)
                     return ($"Model server at {endpoint} answered {(int)response.StatusCode} — is the right model loaded? (backend '{backend}')", null);
                 string body = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
@@ -939,14 +952,25 @@ namespace DevMind.McpServer
             }
             catch (Exception ex)
             {
-                return ($"Model server unreachable at {endpoint} ({ex.Message}). " +
+                // Belt and braces: a malformed key can surface in a header exception's text.
+                string reason = string.IsNullOrEmpty(apiKey) ? ex.Message : ex.Message.Replace(apiKey, "***");
+                return ($"Model server unreachable at {endpoint} ({reason}). " +
                         $"Start it (e.g. llm-launchers\\start-qwen36-mtp-fast.bat) or fix the endpoint for backend '{backend}' " +
                         "in devmind.json \"backends\" (or set DEVMIND_ENDPOINT for the implicit default backend).", null);
             }
 
             if (resolveModelId && string.IsNullOrWhiteSpace(modelId))
-                modelId = await ProbeModelAliasAsync(root, ct).ConfigureAwait(false);
+                modelId = await ProbeModelAliasAsync(root, apiKey, ct).ConfigureAwait(false);
             return (null, modelId);
+        }
+
+        /// <summary>A probe GET carrying <c>Authorization: Bearer</c> when a key is set.</summary>
+        private static HttpRequestMessage ProbeRequest(string url, string? apiKey)
+        {
+            var request = new HttpRequestMessage(HttpMethod.Get, url);
+            if (!string.IsNullOrEmpty(apiKey))
+                request.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", apiKey);
+            return request;
         }
 
         /// <summary>
@@ -984,11 +1008,12 @@ namespace DevMind.McpServer
         /// /v1/models does not name the model. Null on any failure: an unreadable /props is "no
         /// id", never an error of its own (the reachability probe already answered).
         /// </summary>
-        private static async Task<string?> ProbeModelAliasAsync(string serverRoot, CancellationToken ct)
+        private static async Task<string?> ProbeModelAliasAsync(string serverRoot, string? apiKey, CancellationToken ct)
         {
             try
             {
-                using var response = await _http.GetAsync(serverRoot + "/props", ct).ConfigureAwait(false);
+                using var request = ProbeRequest(serverRoot + "/props", apiKey);
+                using var response = await _http.SendAsync(request, ct).ConfigureAwait(false);
                 if (!response.IsSuccessStatusCode) return null;
                 string body = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
                 using var doc = JsonDocument.Parse(string.IsNullOrWhiteSpace(body) ? "{}" : body);

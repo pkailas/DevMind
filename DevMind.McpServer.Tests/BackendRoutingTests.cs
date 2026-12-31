@@ -27,7 +27,7 @@ using Xunit;
 namespace DevMind.McpServer.Tests
 {
     [Collection(ProcessEnvironmentCollection.Name)]
-    public sealed class BackendRoutingTests : IDisposable
+    public sealed partial class BackendRoutingTests : IDisposable
     {
         private const string Qwen4Id = "qwen4-35b-a3b-ultra";
         private const string SwiftId = "swift-1.5-iq3_xxs";
@@ -38,6 +38,7 @@ namespace DevMind.McpServer.Tests
         private readonly string? _priorServerType;
         private readonly string? _priorGlobalDir;
         private readonly string? _priorTasksDir;
+        private readonly string? _priorApiKey;
 
         public BackendRoutingTests()
         {
@@ -48,6 +49,8 @@ namespace DevMind.McpServer.Tests
             _priorServerType = Environment.GetEnvironmentVariable("DEVMIND_SERVER_TYPE");
             _priorGlobalDir = Environment.GetEnvironmentVariable("DEVMIND_GLOBAL_DIR");
             _priorTasksDir = Environment.GetEnvironmentVariable("DEVMIND_TASKS_DIR");
+            _priorApiKey = Environment.GetEnvironmentVariable("DEVMIND_API_KEY");
+            Environment.SetEnvironmentVariable("DEVMIND_API_KEY", null);   // hermetic: no operator key
             Environment.SetEnvironmentVariable("DEVMIND_SERVER_TYPE", "llama");
             Environment.SetEnvironmentVariable("DEVMIND_GLOBAL_DIR", _globalDir);
             Environment.SetEnvironmentVariable("DEVMIND_TASKS_DIR", Path.Combine(_dir, "tasks"));
@@ -59,6 +62,7 @@ namespace DevMind.McpServer.Tests
             Environment.SetEnvironmentVariable("DEVMIND_SERVER_TYPE", _priorServerType);
             Environment.SetEnvironmentVariable("DEVMIND_GLOBAL_DIR", _priorGlobalDir);
             Environment.SetEnvironmentVariable("DEVMIND_TASKS_DIR", _priorTasksDir);
+            Environment.SetEnvironmentVariable("DEVMIND_API_KEY", _priorApiKey);
             try { Directory.Delete(_dir, recursive: true); } catch { /* best effort */ }
         }
 
@@ -537,9 +541,11 @@ namespace DevMind.McpServer.Tests
 
         // ── pure resolution rules ───────────────────────────────────────────
 
+        // Both cases reach the blank-endpoint entry ("" via defaultBackend, " bad " by
+        // name, trimmed), so each fails if the endpoint check is removed.
         [Theory]
         [InlineData("")]
-        [InlineData(" 007 ")]
+        [InlineData(" bad ")]
         public void ResolveBackend_BackendEntryWithoutEndpointIsDropped(string requested)
         {
             var cfg = new TuiConfig

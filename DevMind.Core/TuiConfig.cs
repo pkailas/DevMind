@@ -199,9 +199,19 @@ namespace DevMind
         /// name mapped to a model-server endpoint (and an optional apiKey). Null (absent) or
         /// empty means today's single implicit backend — <c>DEVMIND_ENDPOINT</c> /
         /// <c>DEVMIND_API_KEY</c>, reported as "default". Read at job start, not process
-        /// start, so edits take effect without restarting the MCP server.</summary>
-        [JsonPropertyName("backends")]
+        /// start, so edits take effect without restarting the MCP server. Parsed from
+        /// <see cref="BackendsRaw"/>; entries without a usable endpoint are left out. Read-only
+        /// view: <see cref="Save"/> writes <see cref="BackendsRaw"/>, never this.</summary>
+        [JsonIgnore]
         public Dictionary<string, BackendConfig> Backends { get; set; } = null;
+
+        /// <summary>The "backends" block kept verbatim, like <see cref="McpServers"/>, so
+        /// <see cref="Save"/> round-trips entries this class drops when parsing (blank endpoint,
+        /// odd shape) and unknown keys inside entries. Null (absent) is omitted on write. A raw
+        /// block with entries but no usable <see cref="Backends"/> refuses job starts rather
+        /// than falling back to the legacy endpoint.</summary>
+        [JsonPropertyName("backends")]
+        public JsonObject BackendsRaw { get; set; } = null;
 
         /// <summary>The backend used when devmind_task_start omits <c>backend</c> while
         /// <see cref="Backends"/> is present. Missing or naming an unknown backend refuses
@@ -371,6 +381,7 @@ namespace DevMind
 
                 if (root.TryGetProperty("backends", out var backends) && backends.ValueKind == JsonValueKind.Object)
                 {
+                    config.BackendsRaw = JsonNode.Parse(backends.GetRawText()) as JsonObject;
                     var parsed = new Dictionary<string, BackendConfig>(StringComparer.OrdinalIgnoreCase);
                     foreach (var prop in backends.EnumerateObject())
                     {
