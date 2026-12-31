@@ -54,8 +54,9 @@ namespace DevMind.McpServer
     /// <summary>What a queued job is waiting for: devmind_task_status "waiting_for".</summary>
     internal sealed class JobSlotWait
     {
-        /// <summary>"machine_slot_held" (another job is running on the model) or
-        /// "earlier_job_waiting" (another process's job queued earlier goes first).</summary>
+        /// <summary>"machine_slot_held" (another job is running on the model), "earlier_job_waiting"
+        /// (another process's job queued earlier goes first), or "working_dir_busy" (the
+        /// working directory is in use by another job).</summary>
         public required string Reason { get; init; }
         public string? JobId { get; init; }
         public int Pid { get; init; }
@@ -229,15 +230,101 @@ namespace DevMind.McpServer
             }
         }
 
+        /// <summary>Multi-slot acquire: one ticket on the anchor, then try each slot
+        /// file in order (preferred first) until one is free. Returns the taken
+        /// handle with <see cref="SlotIndex"/> set; degrades like the single-slot
+        /// path when a lock path is unusable.</summary>
+        public static async Task<MachineJobSlot> AcquireMultiAsync(
+            string[] slotPaths, int preferredIndex, JobSlotOwner owner, DateTime queuedUtc,
+            TimeSpan poll, Action<JobSlotWait?> onWait, CancellationToken ct)
+        {
+            ct.ThrowIfCancellationRequested();
+            string anchor = slotPaths[0];
+            Ticket? ticket = null;
+            try
+            {
+                try { ticket = Ticket.Take(anchor, owner.JobId ?? "job", queuedUtc); }
+                catch (Exception ex)
+                {
+                    Console.Error.WriteLine($"[MachineJobSlot] ticket unavailable ({ex.Message}) - waiting without FIFO order");
+                }
+
+                while (true)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    List<TicketInfo> ahead = ticket == null ? new List<TicketInfo>() : ticket.Ahead();
+                    if (ahead.Count == 0)
+                    {
+                        int[] order = new int[slotPaths.Length];
+                        for (int i = 0; i < order.Length; i++) order[i] = (preferredIndex + i) % order.Length;
+                        foreach (int idx in order)
+                        {
+                            MachineJobSlot? slot;
+                            try { slot = TryAcquire(slotPaths[idx], owner); }
+                            catch (Exception ex)
+                            {
+                                string reason = $"machine job slot unusable at {slotPaths[idx]} ({ex.Message}) - running without it";
+                                Console.Error.WriteLine($"[MachineJobSlot] {reason}");
+                                onWait(null);
+                                return new MachineJobSlot(slotPaths[idx], null, reason) { SlotIndex = idx };
+                            }
+                            if (slot != null)
+                            {
+                                slot.SlotIndex = idx;
+                                onWait(null);
+                                return slot;
+                            }
+                        }
+                    }
+
+                    onWait(DescribeWait(slotPaths, ahead));
+                    await Task.Delay(poll, ct).ConfigureAwait(false);
+                }
+            }
+            finally
+            {
+                ticket?.Dispose();
+            }
+        }
+
+        private static JobSlotWait DescribeWait(string[] slotPaths, List<TicketInfo> ahead)
+        {
+            foreach (string p in slotPaths)
+            {
+                JobSlotOwner? holder = ReadOwner(p);
+                if (holder != null && JobProcess.IsAlive(holder.Pid, holder.ProcessStartUtc))
+                    return new JobSlotWait
+                    {
+                        Reason = "machine_slot_held",
+                        JobId = holder.JobId,
+                        Pid = holder.Pid,
+                        Since = holder.AcquiredUtc,
+                        Ahead = ahead.Count,
+                    };
+            }
+            if (ahead.Count > 0)
+                return new JobSlotWait
+                {
+                    Reason = "earlier_job_waiting",
+                    JobId = ahead[0].JobId,
+                    Pid = ahead[0].Pid,
+                    Since = Stamp(ahead[0].QueuedUtc),
+                    Ahead = ahead.Count,
+                };
+            return new JobSlotWait { Reason = "machine_slot_held", Pid = 0 };
+        }
+
         private static JobSlotWait DescribeWait(string lockPath, List<TicketInfo> ahead)
         {
             JobSlotOwner? holder = ReadOwner(lockPath);
+            bool dirLock = lockPath.IndexOf(".dir.", StringComparison.OrdinalIgnoreCase) >= 0;
+            string heldReason = dirLock ? "working_dir_busy" : "machine_slot_held";
             // The slot holder is the better answer when there is one: it is what is actually
             // on the model. A record whose pid is dead is stale (the slot is between jobs).
             if (holder != null && JobProcess.IsAlive(holder.Pid, holder.ProcessStartUtc))
                 return new JobSlotWait
                 {
-                    Reason = "machine_slot_held",
+                    Reason = heldReason,
                     JobId = holder.JobId,
                     Pid = holder.Pid,
                     Since = holder.AcquiredUtc,
@@ -253,8 +340,11 @@ namespace DevMind.McpServer
                     Ahead = ahead.Count,
                 };
             // Busy, but the record is unreadable (mid-write) — still say what we know.
-            return new JobSlotWait { Reason = "machine_slot_held", JobId = holder?.JobId, Pid = holder?.Pid ?? 0, Since = holder?.AcquiredUtc };
+            return new JobSlotWait { Reason = heldReason, JobId = holder?.JobId, Pid = holder?.Pid ?? 0, Since = holder?.AcquiredUtc };
         }
+
+        /// <summary>The slot index this handle holds (0 for single-slot locks).</summary>
+        public int SlotIndex { get; set; }
 
         /// <summary>Releases the slot: clears the owner record (an empty file reads as free),
         /// then closes the handle. Idempotent; never throws.</summary>

@@ -128,7 +128,7 @@ var mcpServices = new McpServices(workingDirectory, additionalWriteRoots,
     rootArgs.WorkingDirectoryIsWriteRoot);
 builder.Services.AddSingleton(mcpServices);
 
-// AgentJobManager: the devmind_task_* headless-agent job queue (one job at a time,
+// AgentJobManager: the devmind_task_* headless-agent job queue (per-backend slots,
 // own worker — deliberately NOT routed through McpServices' tool dispatcher, so
 // status/cancel stay responsive while a task runs for minutes). A finished job may
 // have rewritten anything, so it drops the session file cache — read_file/grep_file

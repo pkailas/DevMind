@@ -13,6 +13,7 @@
 //   5. one long SILENT shell command inside its own timeout is not killed;
 //   6. the harness phases (test baseline, build/test verification) are not counted.
 
+using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
@@ -301,8 +302,12 @@ namespace DevMind.McpServer.Tests
         private readonly CancellationTokenSource _cts = new();
         private readonly Func<int, Stream, CancellationToken, Task> _onPost;
         private int _postCount;
+        private readonly ConcurrentQueue<string> _bodies = new ConcurrentQueue<string>();
 
         public string BaseUrl { get; }
+
+        /// <summary>Every POST body received, in arrival order (wire checks).</summary>
+        public IReadOnlyCollection<string> Bodies => _bodies.ToArray();
 
         public ScriptedLlmServer(Func<int, Stream, CancellationToken, Task> onPost)
         {
@@ -381,6 +386,7 @@ namespace DevMind.McpServer.Tests
                     var (method, body) = await ReadRequestAsync(stream);
                     if (method == "POST" && body.Length > 0)
                     {
+                        _bodies.Enqueue(body);
                         await _onPost(Interlocked.Increment(ref _postCount), stream, _cts.Token);
                         return;
                     }

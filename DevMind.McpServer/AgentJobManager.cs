@@ -3,15 +3,17 @@
 //
 // Background job engine for the devmind_task_* MCP tools: Claude Code (or any MCP
 // client) delegates whole coding tasks; each job runs HeadlessAgent on the local
-// model. Jobs execute STRICTLY ONE AT A TIME — the single llama-server GPU
-// serializes anyway, and a queue beats KV-cache thrash. This queue is deliberately
-// separate from McpServices' tool-dispatch channel: a task runs for minutes, and
-// parking it on the shared dispatcher would block every other tool call.
+// model. Jobs on a named backend run up to the backend's "slots" at once across
+// every DevMind.McpServer process; the implicit "default" backend keeps one
+// machine-wide slot. Two jobs never edit the same working tree at once.
+// This queue is deliberately separate from McpServices' tool-dispatch channel: a
+// task runs for minutes, and parking it on the shared dispatcher would block
+// every other tool call.
 //
-// H-74: one at a time across the MACHINE, not just this process. Claude Desktop runs
-// several McpServer processes, each with its own queue; the job at the head of this
-// queue must also take the machine-wide slot (MachineJobSlot) before it starts, and
-// holds it for its whole lifetime — test baseline, agent turn, build/test verification.
+// H-74: slot locks (MachineJobSlot) are machine-wide, not just per process.
+// Claude Desktop runs several McpServer processes, each with its own queue; a job
+// takes its directory lock then a backend slot before it starts, and holds both
+// for its whole lifetime — test baseline, agent turn, build/test verification.
 // Every job also writes a state file (JobStateFiles) so other processes can see it.
 //
 // Diagnostic policy: stdout belongs to the MCP JSON-RPC transport — any diagnostics
@@ -85,6 +87,12 @@ namespace DevMind.McpServer
         /// <summary>The API key for <see cref="BackendEndpoint"/> (backend apiKey, else
         /// <c>DEVMIND_API_KEY</c>).</summary>
         public string BackendApiKey { get; init; } = "";
+        /// <summary>Slots read from config at start (re-read at continue time).</summary>
+        public int BackendSlots { get; init; } = 1;
+        /// <summary>Parent's slot index a continuation prefers (ignored when >= slots).</summary>
+        public int PreferredSlot { get; init; } = 0;
+        /// <summary>The backend slot index this job holds (null: default or not running).</summary>
+        public int? SlotIndex;
         /// <summary>H-84: the one "[MODEL] ..." line written at the top of the job's transcript -
         /// which profile the model resolved to and which effort word is going on the wire, or the
         /// warning that the model has no profile. Null when there is nothing to say (no model id
@@ -463,8 +471,8 @@ namespace DevMind.McpServer
         public bool FailedOnlyOnLocks => !Succeeded && LockErrorCount > 0 && OtherErrorCount == 0;
     }
 
-    /// <summary>One-at-a-time (machine-wide, H-74) headless-agent job queue with bounded result retention.</summary>
-    internal sealed class AgentJobManager : IDisposable
+    /// <summary>Per-backend-slot (machine-wide, H-74) headless-agent job queue with bounded result retention.</summary>
+    internal sealed partial class AgentJobManager : IDisposable
     {
         /// <summary>Completed jobs retained for devmind_task_result (oldest evicted past this).</summary>
         private const int RetainedJobs = 20;
@@ -750,7 +758,7 @@ namespace DevMind.McpServer
             bool autoThink = true, bool autoExtend = true, int maxExtensions = 2,
             bool carryCutoffReasoning = true,
             string? serverModelId = null, string? modelLine = null, DevMind.TuiConfig? config = null,
-            string backend = "default", string? backendEndpoint = null, string? backendApiKey = null)
+            string backend = "default", string? backendEndpoint = null, string? backendApiKey = null, int backendSlots = 1)
         {
             // H-84: the effort this job sends. Null when thinking is off, and null when thinking
             // is on with no effort at all (per-job value, else devmind.json "reasoningEffortByModel"
@@ -788,6 +796,7 @@ namespace DevMind.McpServer
                 Backend = string.IsNullOrWhiteSpace(backend) ? "default" : backend.Trim(),
                 BackendEndpoint = string.IsNullOrWhiteSpace(backendEndpoint) ? EndpointUrl : backendEndpoint.Trim(),
                 BackendApiKey = backendApiKey ?? ApiKey,
+                BackendSlots = Math.Clamp(backendSlots, 1, 16),
                 ModelLine = modelLine ?? DevMind.ModelProfiles.TranscriptLine(model, profile, sent, think,
                     backend: string.IsNullOrWhiteSpace(backend) ? null : backend.Trim()),
                 AutoThink = autoThink,
@@ -889,6 +898,8 @@ namespace DevMind.McpServer
                 Backend = parent.Backend,
                 BackendEndpoint = parent.BackendEndpoint,
                 BackendApiKey = parent.BackendApiKey,
+                BackendSlots = FreshBackendSlots(parent.Backend),
+                PreferredSlot = parent.SlotIndex ?? 0,
                 ModelLine = parent.ModelLine,
                 AutoThink = parent.AutoThink, // inherited with Think (H-58)
                 CarryCutoffReasoning = carryCutoffReasoning ?? parent.CarryCutoffReasoning, // H-71
@@ -1035,7 +1046,8 @@ namespace DevMind.McpServer
             {
                 return _jobOrder
                     .Select(id => _jobs[id])
-                    .Where(j => j.State == AgentJobState.Queued)
+                    .Where(j => j.State == AgentJobState.Queued
+                        && string.Equals(j.Backend, job.Backend, StringComparison.OrdinalIgnoreCase))
                     .TakeWhile(j => !ReferenceEquals(j, job))
                     .Count();
             }
@@ -1065,47 +1077,75 @@ namespace DevMind.McpServer
 
         private async Task WorkerLoopAsync()
         {
-            await foreach (var job in _queue.Reader.ReadAllAsync(_shutdownCts.Token).ConfigureAwait(false))
+            var running = new List<Task>();
+            try
             {
-                if (job.Cts.IsCancellationRequested)
-                    continue; // cancelled while queued — already finalized by Cancel()
-
-                // H-74: the machine-wide slot. The job stays Queued while another job — in any
-                // server process — holds it; the stall watchdog has not started, so the wait
-                // never counts against timeout_minutes. Cancel() ends the wait.
-                MachineJobSlot slot;
-                try
+                await foreach (var job in _queue.Reader.ReadAllAsync(_shutdownCts.Token).ConfigureAwait(false))
                 {
-                    slot = await AcquireMachineSlotAsync(job).ConfigureAwait(false);
+                    if (job.Cts.IsCancellationRequested)
+                        continue; // cancelled while queued — already finalized by Cancel()
+                    // FIFO: RunJobAsync runs synchronously until its first lock
+                    // acquire, which takes its ticket on disk before any await —
+                    // so the next job's ticket can never precede this job's.
+                    // Yield after the locks so the job body never runs here.
+                    Task t = RunJobAsync(job);
+                    running.Add(t);
+                    await Task.Yield();
+                    // Drop finished tasks so the list (and their closures)
+                    // does not outlive the retention cap.
+                    running.RemoveAll(x => x.IsCompleted);
                 }
-                catch (OperationCanceledException)
-                {
-                    lock (_lock)
-                    {
-                        job.WaitingFor = null;
-                        if (job.State == AgentJobState.Queued)
-                        {
-                            job.State = AgentJobState.Cancelled;   // shutdown while waiting
-                            job.EndedAtUtc = DateTime.UtcNow;
-                        }
-                        JobStateFiles.Write(job);
-                    }
-                    continue;
-                }
+            }
+            catch (OperationCanceledException) { /* shutdown */ }
+            foreach (var t in running)
+                try { await t.ConfigureAwait(false); } catch { /* RunJobAsync never throws */ }
+        }
 
+        private async Task RunJobAsync(AgentJob job)
+        {
+            // Acquire directory then slot (named backend) or the single legacy lock
+            // (default). The job stays Queued while waiting; the stall watchdog has
+            // not started, so the wait never counts against timeout_minutes.
+            MachineJobSlot slot;
+            MachineJobSlot? dirLock = null;
+            try
+            {
+                (slot, dirLock) = await AcquireLocksAsync(job).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
                 lock (_lock)
                 {
-                    // Cancelled between the last wait check and the acquire: give the slot back.
-                    if (job.State != AgentJobState.Queued || job.Cts.IsCancellationRequested)
-                    {
-                        slot.Dispose();
-                        continue;
-                    }
-                    job.State = AgentJobState.Running;
-                    job.StartedAtUtc = DateTime.UtcNow;
-                    job.SlotAcquiredUtc = job.StartedAtUtc;
                     job.WaitingFor = null;
+                    if (job.State == AgentJobState.Queued)
+                    {
+                        job.State = AgentJobState.Cancelled;   // shutdown while waiting
+                        job.EndedAtUtc = DateTime.UtcNow;
+                    }
+                    JobStateFiles.Write(job);
                 }
+                return;
+            }
+
+            lock (_lock)
+            {
+                // Cancelled between the last wait check and the acquire: give the locks back.
+                if (job.State != AgentJobState.Queued || job.Cts.IsCancellationRequested)
+                {
+                    slot.Dispose();
+                    dirLock?.Dispose();
+                    return;
+                }
+                job.State = AgentJobState.Running;
+                job.StartedAtUtc = DateTime.UtcNow;
+                job.SlotAcquiredUtc = job.StartedAtUtc;
+                job.WaitingFor = null;
+                if (!IsDefaultBackend(job.Backend))
+                    job.SlotIndex = slot.SlotIndex;
+            }
+            // Hand off the dispatcher thread before the job body runs, so
+            // the next queued job's ticket is taken first (FIFO).
+            await Task.Yield();
                 // H-37: no wall-clock kill. The stall watchdog below runs for the agent turn
                 // only; the harness phases (test baseline, build/test verification) are not
                 // the agent's time and carry their own timeouts.
@@ -1119,6 +1159,8 @@ namespace DevMind.McpServer
                 JobStateFiles.Write(job);
                 if (slot.DegradedReason != null)
                     job.AppendTail($"\n[job] {slot.DegradedReason}\n");
+                if (dirLock?.DegradedReason != null)
+                    job.AppendTail($"\n[job] {dirLock.DegradedReason}\n");
 
                 // Per JOB, not per session: disposed in the finally below whatever the terminal
                 // state, while the session it was attached to lives on for a continuation.
@@ -1194,6 +1236,8 @@ namespace DevMind.McpServer
                         session = new HeadlessSession(options, job.BackendEndpoint, job.BackendApiKey,
                             job.WorkingDirectory, buildCommand: null, allowCommit: job.AllowCommit,
                             noExecute: job.NoExecute, sessionId: job.Id, backend: job.Backend);
+                        if (job.BackendSlots > 1 && job.SlotIndex is int slotIdx)
+                            session.SetIdSlot(slotIdx);
                         job.Session = session;
                     }
                     else
@@ -1219,6 +1263,7 @@ namespace DevMind.McpServer
                         // A continuation is a new job with a new id, and that is the id the
                         // backend needs on this turn's requests.
                         session.SetJobId(job.Id);
+                        session.SetIdSlot(job.BackendSlots > 1 ? job.SlotIndex : null);
                     }
 
                     // H-84: the job-start line - which profile the model resolved to and which
@@ -1384,12 +1429,12 @@ namespace DevMind.McpServer
 
                     try { _onJobFinished(); } catch { /* never kill the worker */ }
 
-                    // H-74: last — the result and state file are on disk before the next job,
-                    // here or in another process, can start.
+                    // Last — the result and state file are on disk before the next job,
+                    // here or in another process, can start. Slot first, then directory.
                     slot.Dispose();
+                    dirLock?.Dispose();
                 }
             }
-        }
 
         /// <summary>
         /// H-74: waits for the machine-wide slot for <paramref name="job"/>, publishing what it
@@ -1645,6 +1690,7 @@ namespace DevMind.McpServer
                     reasoning_carry_escalations = r?.ReasoningCarryEscalations ?? 0,
                     error = job.Error,
                     backend = job.Backend,
+                    slot = job.SlotIndex,
                     endpoint = job.BackendEndpoint,
                     transcript_path = r?.TranscriptPath,
                     parent_job_id = job.ParentJobId,

@@ -15,20 +15,25 @@ namespace DevMind
         private const int MaxEntries = 200;
 
         private readonly Dictionary<string, CachedFile> _cache = new Dictionary<string, CachedFile>(StringComparer.OrdinalIgnoreCase);
+        private readonly object _gate = new object();
 
         public void Store(string filename, string content)
         {
-            // At capacity and adding a genuinely new key → drop the least-recently-used entry first.
-            // (Overwriting an existing key doesn't grow the cache, so no eviction needed there.)
-            if (_cache.Count >= MaxEntries && !_cache.ContainsKey(filename))
-                EvictLeastRecentlyUsed();
+            lock (_gate)
+            {
+                // At capacity and adding a genuinely new key → drop the least-recently-used entry first.
+                // (Overwriting an existing key doesn't grow the cache, so no eviction needed there.)
+                if (_cache.Count >= MaxEntries && !_cache.ContainsKey(filename))
+                    EvictLeastRecentlyUsed();
 
-            _cache[filename] = new CachedFile(content);
+                _cache[filename] = new CachedFile(content);
+            }
         }
 
         public string GetLineRange(string filename, int startLine, int endLine)
         {
-            if (!_cache.TryGetValue(filename, out var cached)) return null;
+            CachedFile cached;
+            lock (_gate) { if (!_cache.TryGetValue(filename, out cached)) return null; }
             cached.Touch();
             string[] lines = cached.Lines;
             int start = Math.Max(1, startLine) - 1;          // convert to 0-based
@@ -39,28 +44,31 @@ namespace DevMind
 
         public string GetFull(string filename)
         {
-            if (!_cache.TryGetValue(filename, out var cached)) return null;
+            CachedFile cached;
+            lock (_gate) { if (!_cache.TryGetValue(filename, out cached)) return null; }
             cached.Touch();
             return cached.Content;
         }
 
         public int GetLineCount(string filename)
         {
-            if (!_cache.TryGetValue(filename, out var cached)) return -1;
+            CachedFile cached;
+            lock (_gate) { if (!_cache.TryGetValue(filename, out cached)) return -1; }
             cached.Touch();
             return cached.Lines.Length;
         }
 
         public bool Contains(string filename)
         {
-            if (!_cache.TryGetValue(filename, out var cached)) return false;
+            CachedFile cached;
+            lock (_gate) { if (!_cache.TryGetValue(filename, out cached)) return false; }
             cached.Touch();
             return true;
         }
 
         public void Invalidate(string filename)
         {
-            _cache.Remove(filename);
+            lock (_gate) _cache.Remove(filename);
         }
 
         /// <summary>
@@ -74,22 +82,25 @@ namespace DevMind
         public void InvalidateIfStale(string filename, string sourcePath)
         {
             if (string.IsNullOrEmpty(sourcePath)) return;
-            if (!_cache.TryGetValue(filename, out var cached)) return;
-            try
+            lock (_gate)
             {
-                if (!System.IO.File.Exists(sourcePath)
-                    || System.IO.File.GetLastWriteTimeUtc(sourcePath) > cached.StoredAtUtc)
-                    _cache.Remove(filename);
-            }
-            catch
-            {
-                _cache.Remove(filename); // can't verify freshness — a re-read is cheaper than a lie
+                if (!_cache.TryGetValue(filename, out var cached)) return;
+                try
+                {
+                    if (!System.IO.File.Exists(sourcePath)
+                        || System.IO.File.GetLastWriteTimeUtc(sourcePath) > cached.StoredAtUtc)
+                        _cache.Remove(filename);
+                }
+                catch
+                {
+                    _cache.Remove(filename); // can't verify freshness — a re-read is cheaper than a lie
+                }
             }
         }
 
         public void InvalidateAll()
         {
-            _cache.Clear();
+            lock (_gate) _cache.Clear();
         }
 
         /// <summary>

@@ -314,7 +314,7 @@ namespace DevMind
             foreach (char c in Path.GetInvalidFileNameChars())
                 safeLabel = safeLabel.Replace(c, '_');
 
-            string outputPath = Path.Combine(OutputDirectory, $"dm_out_{safeLabel}.txt");
+            string outputPath = Path.Combine(OutputDirectory, $"dm_out_{safeLabel}_{Guid.NewGuid():N}.txt");
             File.WriteAllText(outputPath, content);
 
             string preview = content.Length > previewChars ? content.Substring(0, previewChars) : content;

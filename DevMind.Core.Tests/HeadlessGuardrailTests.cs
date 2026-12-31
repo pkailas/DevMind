@@ -563,13 +563,15 @@ namespace DevMind.Core.Tests
         public void SpillLargeOutput_WritesFullContentUnderOutputDirAndReturnsPointer()
         {
             string big = new string('x', 12_000);
-            string outputPath = Path.Combine(BufferedAgenticHost.OutputDirectory, "dm_out_unittest.txt");
-
             try
             {
                 string result = BufferedAgenticHost.SpillLargeOutput("unittest", big);
 
-                // Full content is on disk, under the dedicated output directory (not the working tree).
+                // The spill file is uniquely named (concurrent jobs must not share it);
+                // take the path from the returned pointer.
+                string outputPath = result.Split("written to: ", 2)[1].Split('\n')[0].Trim().TrimEnd(']');
+                Assert.StartsWith(BufferedAgenticHost.OutputDirectory, outputPath);
+                Assert.StartsWith("dm_out_unittest", Path.GetFileName(outputPath));
                 Assert.True(File.Exists(outputPath));
                 Assert.Equal(big, File.ReadAllText(outputPath));
 
@@ -579,11 +581,23 @@ namespace DevMind.Core.Tests
                 Assert.Contains("See file for full output", result);
                 Assert.True(result.Length < big.Length);
             }
-            finally
+            catch
             {
-                if (File.Exists(outputPath))
-                    File.Delete(outputPath);
+                // no cleanup needed on failure — the unique file is harmless
+                throw;
             }
+        }
+
+        [Fact]
+        public void SpillLargeOutput_SameLabelTwoSpills_GiveTwoFilesWithOwnContent()
+        {
+            string first = new string('a', 1_000);
+            string second = new string('b', 1_000);
+            string p1 = BufferedAgenticHost.SpillLargeOutput("dup", first).Split("written to: ", 2)[1].Split('\n')[0].Trim().TrimEnd(']');
+            string p2 = BufferedAgenticHost.SpillLargeOutput("dup", second).Split("written to: ", 2)[1].Split('\n')[0].Trim().TrimEnd(']');
+            Assert.NotEqual(p1, p2);
+            Assert.Equal(first, File.ReadAllText(p1));
+            Assert.Equal(second, File.ReadAllText(p2));
         }
 
         // ── Headless addendum: frontend-quality rails ─────────────────────────

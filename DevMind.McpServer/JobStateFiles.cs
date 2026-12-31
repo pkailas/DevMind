@@ -37,6 +37,7 @@ namespace DevMind.McpServer
         public string? TranscriptPath { get; init; }
         public string? ParentJobId { get; init; }
         public string? Backend { get; init; }
+        public int? Slot { get; init; }
         public string? Endpoint { get; init; }
         public string? Error { get; init; }
         /// <summary>The waiting_for object as written (null when not waiting).</summary>
@@ -83,6 +84,7 @@ namespace DevMind.McpServer
                     transcript_path = job.TranscriptPath,
                     parent_job_id = job.ParentJobId,
                     backend = job.Backend,
+                    slot = job.SlotIndex,
                     endpoint = job.BackendEndpoint,
                     error = job.Error,
                     waiting_for = job.WaitingFor?.Payload(),
@@ -159,6 +161,7 @@ namespace DevMind.McpServer
                         TranscriptPath = Str("transcript_path"),
                         ParentJobId = Str("parent_job_id"),
                         Backend = Str("backend"),
+                        Slot = root.TryGetProperty("slot", out var slotEl) && slotEl.ValueKind == JsonValueKind.Number && slotEl.TryGetInt32(out int slotVal) ? slotVal : null,
                         Endpoint = Str("endpoint"),
                         Error = Str("error"),
                         WaitingFor = root.TryGetProperty("waiting_for", out var w) && w.ValueKind == JsonValueKind.Object

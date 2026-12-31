@@ -40,6 +40,19 @@ namespace DevMind
         private long _useCounter;   // monotonic stamp source for memory-tier LRU
         private long _diskBytes;    // running sum of spilled file sizes
         private string _sessionDir; // captured on first spill so Clear() deletes the right folder
+        private string _folderId; // headless job id override; null = SessionId.Get()
+
+        /// <summary>Headless sessions use their job id as the spill folder id, so
+        /// concurrent jobs never share a folder. A continuation reuses its session
+        /// and keeps the folder.</summary>
+        public void SetSessionFolderId(string folderId)
+        {
+            if (!string.IsNullOrWhiteSpace(folderId))
+                _folderId = folderId;
+        }
+
+        /// <summary>The folder id this cache spills under.</summary>
+        internal string FolderIdForTest => _folderId ?? SessionId.Get();
 
         // Cumulative session counters (surfaced via CacheStats / the /cache command).
         private long _memoryHits;
@@ -412,7 +425,7 @@ namespace DevMind
         private string EnsureSessionDir()
         {
             if (_sessionDir == null)
-                _sessionDir = SessionDirFor(SessionId.Get());
+                _sessionDir = SessionDirFor(_folderId ?? SessionId.Get());
             Directory.CreateDirectory(_sessionDir);
             return _sessionDir;
         }
@@ -457,6 +470,13 @@ namespace DevMind
 
                         string sessionId = Path.GetFileName(sessionDir);
                         if (keep.Contains(sessionId)) continue; // resumable or current — preserve
+                        // Headless job folders (job-*) belong to live McpServer jobs,
+                        // so skip them while recent (sessions expire after 60 min idle;
+                        // 24 h is a generous safety margin). Older ones are crashed
+                        // leftovers and are reclaimed as before.
+                        if (sessionId.StartsWith("job-", StringComparison.OrdinalIgnoreCase)
+                            && Directory.GetLastWriteTimeUtc(nearlineDir) > DateTime.UtcNow - TimeSpan.FromHours(24))
+                            continue;
 
                         Directory.Delete(nearlineDir, recursive: true);
                     }

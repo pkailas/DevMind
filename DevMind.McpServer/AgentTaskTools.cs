@@ -240,9 +240,10 @@ namespace DevMind.McpServer
             "Delegate a whole coding task to DevMind's local agent (runs on a local GPU model at zero " +
             "API cost). The agent works autonomously inside working_dir: it reads files, edits, runs " +
             "shell/build/test commands, and iterates until done. Returns a job_id immediately — poll " +
-            "devmind_task_status, then fetch devmind_task_result. Jobs run one at a time across the whole " +
-            "machine — every DevMind server process (conversation) shares one job slot on the model; a job " +
-            "waiting for another conversation's job stays queued and devmind_task_status shows waiting_for. Write the " +
+            "devmind_task_status, then fetch devmind_task_result. Jobs on a named backend run up to the backend's " +
+            "\"slots\" count at once (across every DevMind server process); the implicit \"default\" backend " +
+            "runs one at a time machine-wide. Two jobs on the same working tree never run together. A job " +
+            "waiting stays queued and devmind_task_status shows waiting_for. Write the " +
             "prompt like a task brief for a junior developer: include the goal, relevant file paths, " +
             "and how to verify success. Do not edit files under working_dir while the job runs. " +
             "Estimate max_depth to the task size (verify ~25, single-file feature ~40, cross-cutting " +
@@ -375,7 +376,8 @@ namespace DevMind.McpServer
                     carryCutoffReasoning: carry_cutoff_reasoning ?? true,
                     backend: resolvedBackend.Name,
                     backendEndpoint: resolvedBackend.Endpoint,
-                    backendApiKey: resolvedBackend.ApiKey);
+                    backendApiKey: resolvedBackend.ApiKey,
+                    backendSlots: AgentJobManager.SlotsForBackend(resolvedBackend.Name, config));
 
                 const string startHint =
                     "Poll devmind_task_status with this job_id; fetch devmind_task_result when done.";
@@ -383,14 +385,15 @@ namespace DevMind.McpServer
                 return JsonSerializer.Serialize(depthNotice == null
                     ? (object)new
                     {
-                        job_id = job.Id,
-                        state = "queued",
-                        queue_position = _jobs.QueuePosition(job),
-                        backend = job.Backend,
-                        endpoint = job.BackendEndpoint,
-                        max_depth = maxDepth,
-                        reasoning_effort = job.ReasoningEffort,
-                        hint = startHint,
+                job_id = job.Id,
+                state = "queued",
+                queue_position = _jobs.QueuePosition(job),
+                backend = job.Backend,
+                slot = job.SlotIndex,
+                endpoint = job.BackendEndpoint,
+                max_depth = maxDepth,
+                reasoning_effort = job.ReasoningEffort,
+                hint = startHint,
                     }
                     : new
                     {
@@ -398,6 +401,7 @@ namespace DevMind.McpServer
                         state = "queued",
                         queue_position = _jobs.QueuePosition(job),
                         backend = job.Backend,
+                        slot = job.SlotIndex,
                         endpoint = job.BackendEndpoint,
                         max_depth = maxDepth,
                         reasoning_effort = job.ReasoningEffort,
@@ -492,6 +496,7 @@ namespace DevMind.McpServer
                         state = "queued",
                         queue_position = _jobs.QueuePosition(job),
                         backend = job.Backend,
+                        slot = job.SlotIndex,
                         endpoint = job.BackendEndpoint,
                         max_depth = maxDepth,
                         hint = continueHint,
@@ -503,6 +508,7 @@ namespace DevMind.McpServer
                         state = "queued",
                         queue_position = _jobs.QueuePosition(job),
                         backend = job.Backend,
+                        slot = job.SlotIndex,
                         endpoint = job.BackendEndpoint,
                         max_depth = maxDepth,
                         max_depth_notice = depthNotice,
@@ -526,7 +532,7 @@ namespace DevMind.McpServer
             "the agent paused with specific questions (in the result answer) — answer them via " +
             "devmind_task_continue. effective_max_depth is the cap in force (max_depth plus any " +
             "auto_extend extensions; depth_extensions_used counts them). A queued job that is waiting for the " +
-            "machine-wide job slot shows waiting_for: {reason (machine_slot_held | earlier_job_waiting), job_id, pid, " +
+            "job slot shows waiting_for: {reason (machine_slot_held | earlier_job_waiting | working_dir_busy), job_id, pid, " +
             "since, other_process, ahead}; the stall timeout does not run while it waits. A job id owned by ANOTHER " +
             "DevMind server process (another conversation) is answered read-only from its state file, with " +
             "other_process true and owner_pid; \"orphaned\" means its server exited before it finished. " +
@@ -591,6 +597,7 @@ namespace DevMind.McpServer
                 job_id = job.Id,
                 state = DisplayState(job),
                 backend = job.Backend,
+                slot = job.SlotIndex,
                 endpoint = job.BackendEndpoint,
                 incomplete_reasons = job.IsIncomplete ? job.IncompleteReasons() : null,
                 self_report_note = job.SelfReportNote,
@@ -625,6 +632,7 @@ namespace DevMind.McpServer
                 job_id = j.Id,
                 state = DisplayState(j),
                 backend = j.Backend,
+                slot = j.SlotIndex,
                 endpoint = j.BackendEndpoint,
                 prompt_snippet = Snippet(j.Prompt, 120),
                 working_dir = j.WorkingDirectory,
@@ -650,6 +658,7 @@ namespace DevMind.McpServer
                 job_id = r.JobId,
                 state = r.EffectiveState,
                 backend = r.Backend,
+                slot = r.Slot,
                 endpoint = r.Endpoint,
                 prompt_snippet = r.PromptSnippet,
                 working_dir = r.WorkingDir,
@@ -740,6 +749,7 @@ namespace DevMind.McpServer
                 job_id = job.Id,
                 state = DisplayState(job),
                 backend = job.Backend,
+                slot = job.SlotIndex,
                 endpoint = job.BackendEndpoint,
                 incomplete_reasons = job.IsIncomplete ? job.IncompleteReasons() : null,
                 self_report_note = job.SelfReportNote,
@@ -1320,6 +1330,7 @@ namespace DevMind.McpServer
                 job_id = r.JobId,
                 state,
                 backend = r.Backend,
+                slot = r.Slot,
                 endpoint = r.Endpoint,
                 other_process = true,
                 owner_pid = r.Pid,

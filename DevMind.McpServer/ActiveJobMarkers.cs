@@ -43,6 +43,8 @@ namespace DevMind.McpServer
         public string? StartedAtUtc { get; init; }
         public string? WorkingDir { get; init; }
         public string? Transcript { get; init; }
+        public string? Backend { get; init; }
+        public int? Slot { get; init; }
         /// <summary>The owning process's start time, when the marker recorded it.</summary>
         public DateTime? ProcessStartUtc { get; init; }
     }
@@ -77,6 +79,8 @@ namespace DevMind.McpServer
                     pid = Environment.ProcessId,
                     process_start_utc = JobProcess.OwnStartUtc?.ToString("yyyy-MM-dd HH:mm:ss"),
                     working_dir = job.WorkingDirectory,
+                    backend = job.Backend,
+                    slot = job.SlotIndex,
                     started_at_utc = DateTime.UtcNow.ToString("yyyy-MM-dd HH:mm:ss"),
                     transcript = transcriptPath,
                 }));
@@ -126,6 +130,8 @@ namespace DevMind.McpServer
                     StartedAtUtc = Str("started_at_utc"),
                     WorkingDir = Str("working_dir"),
                     Transcript = Str("transcript"),
+                    Backend = Str("backend"),
+                    Slot = root.TryGetProperty("slot", out var slotEl) && slotEl.ValueKind == JsonValueKind.Number && slotEl.TryGetInt32(out int slotVal) ? slotVal : null,
                     ProcessStartUtc = processStart,
                 };
             }

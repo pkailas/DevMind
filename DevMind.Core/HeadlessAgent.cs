@@ -234,6 +234,8 @@ namespace DevMind
             // sessionId is exactly that id (the job runner passes job.Id); a null sessionId —
             // every non-job use — leaves the client header-free, unchanged behaviour.
             _llmClient.JobId = sessionId;
+            if (!string.IsNullOrWhiteSpace(sessionId))
+                _llmClient.NearlineCache.SetSessionFolderId(sessionId);
 
             _host = new BufferedAgenticHost(workingDirectory,
                 cancelTurn: () => _currentTurnCts?.Cancel(),
@@ -1059,6 +1061,12 @@ namespace DevMind
         public void SetJobId(string jobId)
         {
             _llmClient.JobId = jobId;
+        }
+
+        /// <summary>Sticky id_slot for a multi-slot backend job; null omits the field.</summary>
+        public void SetIdSlot(int? slotIndex)
+        {
+            _llmClient.IdSlot = slotIndex;
         }
 
         /// <summary>H-84: the one line this session writes at the top of every turn's transcript -

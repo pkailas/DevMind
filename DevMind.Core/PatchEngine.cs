@@ -991,7 +991,7 @@ namespace DevMind
                     Directory.CreateDirectory(backupDir);
                     string timestamp = DateTime.Now.ToString("yyyyMMdd_HHmmss_fff");
                     backupPath = Path.Combine(backupDir,
-                        $"{Path.GetFileName(resolved.FullPath)}.{timestamp}.bak");
+                        $"{Path.GetFileName(resolved.FullPath)}.{timestamp}.{Guid.NewGuid():N}.bak");
                     File.Copy(resolved.FullPath, backupPath, overwrite: true);
                 }
                 catch { backupPath = null; }

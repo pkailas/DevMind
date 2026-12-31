@@ -155,6 +155,10 @@ namespace DevMind
         /// </summary>
         public string JobId { get; set; }
 
+        /// <summary>Sticky server slot index for a multi-slot backend job (llama.cpp -np N).
+        /// Null = omit <c>id_slot</c> entirely (slots == 1, "default" backend, TUI/CLI).</summary>
+        public int? IdSlot { get; set; }
+
         private string _taskScratchpad = "";
         private const int ScratchpadMaxTokens = 200;
 
@@ -4490,6 +4494,11 @@ namespace DevMind
             if (maxTokens > 0)
             {
                 request["max_tokens"] = maxTokens;
+            }
+
+            if (IdSlot is int slotIndex)
+            {
+                request["id_slot"] = slotIndex;
             }
 
             // vLLM omits the streaming usage object unless explicitly requested. Without this,

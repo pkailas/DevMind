@@ -24,6 +24,11 @@ namespace DevMind
 
         [JsonPropertyName("apiKey")]
         public string ApiKey { get; set; } = "";
+
+        /// <summary>Concurrent job slots on this backend ("slots": N in devmind.json).
+        /// Default 1; clamped to 1..16. A non-integer value parses as 1.</summary>
+        [JsonPropertyName("slots")]
+        public int Slots { get; set; } = 1;
     }
 
     public sealed class TuiConfig
@@ -393,7 +398,11 @@ namespace DevMind
                         if (string.IsNullOrWhiteSpace(endpoint)) continue;
                         string apiKey = prop.Value.TryGetProperty("apiKey", out var ak)
                             && ak.ValueKind == JsonValueKind.String ? ak.GetString() ?? "" : "";
-                        parsed[name] = new BackendConfig { Endpoint = endpoint, ApiKey = apiKey };
+                        int slots = 1;
+                        if (prop.Value.TryGetProperty("slots", out var sl)
+                            && sl.ValueKind == JsonValueKind.Number && sl.TryGetInt32(out int s))
+                            slots = Math.Clamp(s, 1, 16);
+                        parsed[name] = new BackendConfig { Endpoint = endpoint, ApiKey = apiKey, Slots = slots };
                     }
                     if (parsed.Count > 0)
                         config.Backends = parsed;

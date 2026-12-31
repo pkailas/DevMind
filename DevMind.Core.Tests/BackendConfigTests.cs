@@ -45,6 +45,21 @@ namespace DevMind.Core.Tests
         }
 
         [Fact]
+        public void Backends_SlotsParsesAndClamps()
+        {
+            var cfg = Load("{ \"backends\": { \"a\": { \"endpoint\": \"http://h/v1\", \"slots\": 4 }, " +
+                            "\"b\": { \"endpoint\": \"http://h/v1\", \"slots\": 99 }, " +
+                            "\"c\": { \"endpoint\": \"http://h/v1\", \"slots\": 0 }, " +
+                            "\"d\": { \"endpoint\": \"http://h/v1\", \"slots\": \"x\" }, " +
+                            "\"e\": { \"endpoint\": \"http://h/v1\" } } }");
+            Assert.Equal(4, cfg.Backends["a"].Slots);
+            Assert.Equal(16, cfg.Backends["b"].Slots);
+            Assert.Equal(1, cfg.Backends["c"].Slots);
+            Assert.Equal(1, cfg.Backends["d"].Slots);
+            Assert.Equal(1, cfg.Backends["e"].Slots);
+        }
+
+        [Fact]
         public void Backends_ApiKeyWhenPresentIsKept()
         {
             var cfg = Load("{ \"backends\": { \"x\": { \"endpoint\": \"http://h/v1\", \"apiKey\": \"sekret\" } } }");
