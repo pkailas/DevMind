@@ -38,14 +38,40 @@ client.
 clear message if it's down. The same probe reads the model id, and a model DevMind
 does not know (no reasoning profile) refuses a `think` job rather than guessing its
 effort rules - add the id to the profile table, or map it with devmind.json
-`modelProfileAliases`, or start with `think: false`. Jobs run **one at a time across
-the whole machine** (single GPU — a queue beats KV-cache thrash): every DevMind server process — one per
-Claude conversation — shares one job slot. Additional jobs queue with a reported
-position; a job waiting for another conversation's job stays `queued`, and
-`devmind_task_status` shows what it is waiting for (`waiting_for`: job id, pid, since).
-The stall timeout does not run while a job waits, and a waiting job can be cancelled.
+`modelProfileAliases`, or start with `think: false`. With **no `backends` block** in
+devmind.json, jobs run **one at a time across the whole machine** (single GPU — a
+queue beats KV-cache thrash): every DevMind server process — one per
+Claude conversation — shares one job slot. With `backends` configured, jobs on a
+named backend run up to that backend's `slots` at once (see **Backends and slots**
+below), still one job per git tree, and jobs on different backends run together.
+Additional jobs queue with a reported position; a job waiting for another
+conversation's job stays `queued`, and `devmind_task_status` shows what it is
+waiting for (`waiting_for`: job id, pid, since). The stall timeout does not run
+while a job waits, and a waiting job can be cancelled.
 `devmind_task_list` also shows other conversations' jobs (`other_process: true`), and
 `devmind_task_status` / `devmind_task_result` work on their ids (read-only).
+
+**Backends and slots** live in `%APPDATA%\devmind\devmind.json`. A `backends`
+block names model servers; `defaultBackend` names the one used when a start
+omits `backend`:
+
+```json
+{
+  "backends": {
+    "007": { "endpoint": "http://127.0.0.1:8080/v1", "slots": 2 },
+    "strata": { "endpoint": "http://127.0.0.1:8081/v1", "slots": 1 }
+  },
+  "defaultBackend": "007"
+}
+```
+
+`slots` defaults to 1 and is capped at 16; keep it no higher than the server's
+own slot count (its `-np`). Up to `slots` jobs run at once on that backend, in
+queue order, and each job's requests carry `id_slot` so its prompt cache stays
+on its own slot. Only one job edits a git tree at a time — worktrees count as
+separate trees — and jobs on different backends run together. With no `backends`
+block, jobs use the implicit `default` backend on `DEVMIND_ENDPOINT` and run one
+at a time, as before.
 
 **Effort defaults** live in `%APPDATA%\devmind\devmind.json`. A job that names no
 `reasoning_effort` takes them in this order: a `reasoningEffortByModel` entry for **that

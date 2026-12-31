@@ -53,7 +53,7 @@ namespace DevMind
     /// auto-approving interaction defaults (safe for headless use). Interactive hosts
     /// subclass and override the prompt virtuals; see file header.
     /// </summary>
-    public class BufferedAgenticHost : IAgenticHost, IActionJournal
+    public class BufferedAgenticHost : IAgenticHost, IActionJournal, IDisposable
     {
         // ── Fields ───────────────────────────────────────────────────────────────
 
@@ -444,6 +444,29 @@ namespace DevMind
                 var (_, backupPath) = _patchBackupStack.Pop();
                 try { File.Delete(backupPath); } catch { /* a locked or already-deleted backup must not abort the drain */ }
             }
+        }
+
+        /// <summary>
+        /// Shuts down this host's language servers without ending the host: the
+        /// session stays usable and the next LSP tool call restarts them lazily.
+        /// Called when a job ends but its session is retained for continuation.
+        /// </summary>
+        public void ShutdownLanguageServers() => _lspTools.ShutdownLanguageServers();
+
+        private bool _disposed;
+
+        /// <summary>
+        /// Ends the host: disposes its <see cref="LspToolService"/> (stopping
+        /// any language-server child processes). Idempotent; safe when no LSP
+        /// tool was ever used. Interactive skins (CLI/TUI) live for the whole
+        /// process and never call this — process exit ends their servers. The
+        /// headless session disposes its host on session disposal.
+        /// </summary>
+        public void Dispose()
+        {
+            if (_disposed) return;
+            _disposed = true;
+            try { _lspTools.Dispose(); } catch { /* never let a disposal path throw */ }
         }
 
 

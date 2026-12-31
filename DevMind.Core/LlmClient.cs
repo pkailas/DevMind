@@ -910,6 +910,21 @@ namespace DevMind
         }
 
         /// <summary>
+        /// Stamps <c>id_slot</c> on a chat/completions payload when this client
+        /// holds a multi-slot backend slot (<see cref="IdSlot"/>). Null omits it
+        /// entirely, so single-slot and default-backend requests are unchanged.
+        /// Shared by <see cref="BuildRequestJson"/> and the compaction summary
+        /// request in <c>GenerateSummaryAsync</c>: the summary is a chat request
+        /// on the same backend, and without the slot it could land on any server
+        /// slot and evict another job's prompt cache.
+        /// </summary>
+        private void ApplyIdSlot(JObject request)
+        {
+            if (IdSlot is int slotIndex)
+                request["id_slot"] = slotIndex;
+        }
+
+        /// <summary>
         /// Disposes the current HttpClient and creates a fresh one with the same settings.
         /// Called when a health check detects a stale TCP connection.
         /// </summary>
@@ -3501,6 +3516,8 @@ namespace DevMind
                 if (!string.IsNullOrWhiteSpace(modelName))
                     request["model"] = modelName;
 
+                ApplyIdSlot(request);
+
                 string summaryJson = request.ToString(Formatting.None);
 
                 // One request built per attempt: the retry must re-send the payload, and an
@@ -4522,10 +4539,7 @@ namespace DevMind
                 request["max_tokens"] = maxTokens;
             }
 
-            if (IdSlot is int slotIndex)
-            {
-                request["id_slot"] = slotIndex;
-            }
+            ApplyIdSlot(request);
 
             // vLLM omits the streaming usage object unless explicitly requested. Without this,
             // ParseLiveUsage/ParseVllmUsage/FinalizeVllmTimings receive no usage and the tok/s +

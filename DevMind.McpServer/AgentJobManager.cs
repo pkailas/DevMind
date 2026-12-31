@@ -935,6 +935,10 @@ namespace DevMind.McpServer
 
         private void Register(AgentJob job)
         {
+            // Session disposals run OUTSIDE _lock: disposing a session stops
+            // language servers, whose shutdown waits seconds for child processes.
+            // Holding _lock that long would stall every status/start/cancel call.
+            var expired = new List<HeadlessSession>();
             lock (_lock)
             {
                 _jobs[job.Id] = job;
@@ -948,7 +952,7 @@ namespace DevMind.McpServer
                         && j.State is AgentJobState.Done or AgentJobState.Failed or AgentJobState.Cancelled
                         && DateTime.UtcNow - j.Session.LastActivityUtc > SessionIdleExpiry)
                     {
-                        try { j.Session.Dispose(); } catch { }
+                        expired.Add(j.Session!);
                         j.Session = null;
                     }
                 }
@@ -959,11 +963,15 @@ namespace DevMind.McpServer
                     string? evictId = _jobOrder.FirstOrDefault(id =>
                         _jobs[id].State is AgentJobState.Done or AgentJobState.Failed or AgentJobState.Cancelled);
                     if (evictId == null) break;
-                    try { _jobs[evictId].Session?.Dispose(); } catch { }
+                    if (_jobs[evictId].Session != null)
+                        expired.Add(_jobs[evictId].Session!);
+                    _jobs[evictId].Session = null;
                     _jobOrder.Remove(evictId);
                     _jobs.Remove(evictId);
                 }
             }
+            foreach (var session in expired)
+                try { session.Dispose(); } catch { }
         }
 
         public AgentJob? Get(string jobId)
@@ -1111,49 +1119,37 @@ namespace DevMind.McpServer
 
         private async Task RunJobAsync(AgentJob job)
         {
-            // Acquire directory then slot (named backend) or the single legacy lock
-            // (default). The job stays Queued while waiting; the stall watchdog has
-            // not started, so the wait never counts against timeout_minutes.
-            MachineJobSlot slot;
+            // One outer try/finally from lock acquisition to the end of the body:
+            // nothing between taking the locks and the try/finally (transcript
+            // path, marker, state file, degraded notes) can leak the locks.
+            // The job stays Queued while waiting; the stall watchdog has not
+            // started, so the wait never counts against timeout_minutes.
+            MachineJobSlot? slot = null;
             MachineJobSlot? dirLock = null;
             try
             {
                 (slot, dirLock) = await AcquireLocksAsync(job).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
-            {
+
                 lock (_lock)
                 {
-                    job.WaitingFor = null;
-                    if (job.State == AgentJobState.Queued)
+                    // Cancelled between the last wait check and the acquire: the
+                    // finally below gives the locks back.
+                    if (job.State != AgentJobState.Queued || job.Cts.IsCancellationRequested)
                     {
-                        job.State = AgentJobState.Cancelled;   // shutdown while waiting
-                        job.EndedAtUtc = DateTime.UtcNow;
+                        if (job.State == AgentJobState.Queued) job.State = AgentJobState.Cancelled; // shutdown
+                        job.WaitingFor = null;
+                        return;
                     }
-                    JobStateFiles.Write(job);
+                    job.State = AgentJobState.Running;
+                    job.StartedAtUtc = DateTime.UtcNow;
+                    job.SlotAcquiredUtc = job.StartedAtUtc;
+                    job.WaitingFor = null;
+                    if (!IsDefaultBackend(job.Backend))
+                        job.SlotIndex = slot?.SlotIndex;
                 }
-                return;
-            }
-
-            lock (_lock)
-            {
-                // Cancelled between the last wait check and the acquire: give the locks back.
-                if (job.State != AgentJobState.Queued || job.Cts.IsCancellationRequested)
-                {
-                    slot.Dispose();
-                    dirLock?.Dispose();
-                    return;
-                }
-                job.State = AgentJobState.Running;
-                job.StartedAtUtc = DateTime.UtcNow;
-                job.SlotAcquiredUtc = job.StartedAtUtc;
-                job.WaitingFor = null;
-                if (!IsDefaultBackend(job.Backend))
-                    job.SlotIndex = slot.SlotIndex;
-            }
-            // Hand off the dispatcher thread before the job body runs, so
-            // the next queued job's ticket is taken first (FIFO).
-            await Task.Yield();
+                // Hand off the dispatcher thread before the job body runs, so
+                // the next queued job's ticket is taken first (FIFO).
+                await Task.Yield();
                 // H-37: no wall-clock kill. The stall watchdog below runs for the agent turn
                 // only; the harness phases (test baseline, build/test verification) are not
                 // the agent's time and carry their own timeouts.
@@ -1165,12 +1161,12 @@ namespace DevMind.McpServer
 
                 ActiveJobMarkers.Write(job, transcriptPath);
                 JobStateFiles.Write(job);
-                if (slot.DegradedReason != null)
+                if (slot?.DegradedReason != null)
                     job.AppendTail($"\n[job] {slot.DegradedReason}\n");
                 if (dirLock?.DegradedReason != null)
                     job.AppendTail($"\n[job] {dirLock.DegradedReason}\n");
 
-                // Per JOB, not per session: disposed in the finally below whatever the terminal
+                // Per JOB, not per session: disposed in the inner finally below whatever the terminal
                 // state, while the session it was attached to lives on for a continuation.
                 IMcpClientManager? jobMcp = null;
 
@@ -1435,15 +1431,64 @@ namespace DevMind.McpServer
                     // permanently. The backups play no part in a continuation: the stack is
                     // write-only, with no path that restores a file from one.
                     try { job.Session?.DrainPatchBackups(); } catch { /* never kill the worker */ }
+                    // Language servers stop with the job but the session stays
+                    // usable: a continuation restarts them lazily on demand.
+                    try { job.Session?.ShutdownLanguageServers(); } catch { /* never kill the worker */ }
 
                     try { _onJobFinished(); } catch { /* never kill the worker */ }
 
                     // Last — the result and state file are on disk before the next job,
                     // here or in another process, can start. Slot first, then directory.
-                    slot.Dispose();
+                    slot?.Dispose();
                     dirLock?.Dispose();
                 }
             }
+            catch (OperationCanceledException)
+            {
+                // Cancelled while waiting for a lock (or shutdown): the job
+                // never ran, so it ends Cancelled, not Failed.
+                lock (_lock)
+                {
+                    job.WaitingFor = null;
+                    if (job.State == AgentJobState.Queued)
+                    {
+                        job.State = AgentJobState.Cancelled;
+                        job.EndedAtUtc = DateTime.UtcNow;
+                    }
+                    JobStateFiles.Write(job);
+                }
+            }
+            catch (Exception ex)
+            {
+                // Anything else between lock acquisition and the body (transcript
+                // path, marker, state file, degraded notes) must END the job:
+                // swallowing it here would leave the job Queued forever.
+                lock (_lock)
+                {
+                    if (job.State is AgentJobState.Queued or AgentJobState.Running)
+                    {
+                        job.State = AgentJobState.Failed;
+                        job.Error = ex.Message;
+                        job.WaitingFor = null;
+                    }
+                }
+                Console.Error.WriteLine($"[AgentJobManager] {job.Id} crashed before the body: {ex}");
+            }
+            finally
+            {
+                // The inner finally already finalized the job when the body ran;
+                // only a path that never reached it needs terminal bookkeeping.
+                if (job.EndedAtUtc == null)
+                {
+                    job.EndedAtUtc = DateTime.UtcNow;
+                    ActiveJobMarkers.Clear(job.Id);
+                    WriteResultSidecar(job);
+                    JobStateFiles.Write(job);
+                }
+                slot?.Dispose();
+                dirLock?.Dispose();
+            }
+        }
 
         /// <summary>
         /// H-74: waits for the machine-wide slot for <paramref name="job"/>, publishing what it
@@ -1835,15 +1880,24 @@ namespace DevMind.McpServer
         {
             _queue.Writer.TryComplete();
             _shutdownCts.Cancel();
+            // Sessions are disposed OUTSIDE _lock: stopping language servers
+            // can wait seconds, and holding the lock would stall the shutdown
+            // path itself. Cancellation stays under the lock.
+            List<HeadlessSession> sessions;
             lock (_lock)
             {
+                sessions = _jobs.Values
+                    .Select(j => j.Session)
+                    .Where(s => s != null)
+                    .Cast<HeadlessSession>().ToList();
                 foreach (var job in _jobs.Values)
                 {
                     job.Cts.Cancel();
-                    try { job.Session?.Dispose(); } catch { }
                     job.Session = null;
                 }
             }
+            foreach (var session in sessions)
+                try { session.Dispose(); } catch { }
             try { _workerTask.Wait(TimeSpan.FromSeconds(2)); } catch { }
             // Graceful shutdown — don't leave a stale busy signal. Only this manager's jobs:
             // another process's marker is its own business (H-66).

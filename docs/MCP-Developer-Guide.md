@@ -74,12 +74,15 @@ the job pattern in `AgentTaskTools` / `AgentJobManager`:
   minutes later), clamps `max_depth` (default 40, 1–100) and `timeout_minutes`
   (default 10, 1–240; a STALL window since H-37 — the job runner's watchdog cancels the
   agent turn only after that long with no progress, never on wall-clock time), and enqueues. Returns `job_id` + queue position.
-- Jobs execute **strictly one at a time across the machine** — single GPU; a
-  queue beats KV-cache thrash. Each server process keeps its own in-process queue
-  (a server restart loses it — acceptable, the client re-submits), and the job at
-  its head must also take the **machine-wide job slot** before it starts (H-74):
-  Claude Desktop runs several McpServer processes, one per conversation, and they
-  all share the one model behind `DEVMIND_ENDPOINT`.
+- Jobs execute **one at a time per backend slot** — single GPU; a queue beats
+  KV-cache thrash. Each server process keeps its own in-process queue (a server
+  restart loses it — acceptable, the client re-submits), and the job at its head
+  must take its locks before it starts (H-74): Claude Desktop runs several
+  McpServer processes, one per conversation, and they all share the same lock
+  files. With no `backends` block in devmind.json every job uses the implicit
+  `default` backend and the single legacy machine-wide slot; with `backends`,
+  each backend owns `slots` lock files (default 1, cap 16, never above the
+  server's own `-np`) and up to that many jobs run at once on it.
   - The slot is an exclusive handle on `%LOCALAPPDATA%\devmind\job-slot.lock`
     (`DEVMIND_JOB_SLOT_LOCK` overrides the path): opened ReadWrite with
     `FileShare.Read`, so any second ReadWrite open fails with a sharing violation.
@@ -88,6 +91,13 @@ the job pattern in `AgentTaskTools` / `AgentJobManager`:
     handle. A killed or crashed server's handle is closed by the OS, so the slot
     can never stay stuck. Not a named Mutex (thread-affine; a job spans async
     continuations) and not a named Semaphore (survives its holder's death).
+  - A named-backend job takes the working-directory lock first, then a backend
+    slot; a `default` job takes the legacy slot first, then the directory lock
+    (see `AgentJobManager.Slots.cs` for why the two orders cannot deadlock).
+    The directory lock is one job per git tree (worktrees count as separate
+    trees); jobs on different backends in different trees run together. Release
+    is slot first, then directory, at the end of the job. A multi-slot job's
+    requests carry `id_slot` (including the compaction summary request).
   - The slot is held for the job's whole lifetime: test baseline, agent turn, and
     build/test verification. The result sidecar and state file are written before
     it is released.
