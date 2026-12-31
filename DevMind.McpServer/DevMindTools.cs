@@ -465,7 +465,7 @@ internal sealed class DevMindTools
                 string apiKey = Environment.GetEnvironmentVariable("DEVMIND_API_KEY") ?? "";
 
                 var ingest = await DocumentLibrarian.IngestAsync(
-                    new HeadlessOptions(), endpoint, apiKey,
+                    new HeadlessOptions { ModelProfileAliases = config.ModelProfileAliases }, endpoint, apiKey,
                     config.LibraryEmbeddingEndpoint, config.LibraryConnectionString,
                     fullPath, pages_per_chunk > 0 ? pages_per_chunk : 5,
                     line => Console.Error.Write(line),

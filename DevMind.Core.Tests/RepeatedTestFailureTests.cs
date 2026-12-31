@@ -362,7 +362,8 @@ namespace DevMind.Core.Tests
         private string Shell(string file) => FakeSseServer.BuildToolCallSse("run_shell",
             "{\"command\":\"Get-Content -Raw '" + Path.Combine(_dir, file).Replace("\\", "\\\\") + "'\"}");
 
-        private async Task<HeadlessAgentResult> Run(FakeSseServer server, bool think = false, bool autoThink = true, int maxDepth = 8)
+        private async Task<HeadlessAgentResult> Run(FakeSseServer server, bool think = false, bool autoThink = true, int maxDepth = 8,
+            string? effort = "low", string? thinkingOffEffort = null)
         {
             string? prior = Environment.GetEnvironmentVariable("DEVMIND_SERVER_TYPE");
             Environment.SetEnvironmentVariable("DEVMIND_SERVER_TYPE", "llama");
@@ -377,7 +378,8 @@ namespace DevMind.Core.Tests
                         ManualContextSize = 32768,
                         AgenticLoopMaxDepth = maxDepth,
                         ShowLlmThinking = think,
-                        ReasoningEffort = "low",
+                        ReasoningEffort = effort,
+                        ThinkingOffEffort = thinkingOffEffort,
                         AutoThink = autoThink,
                     },
                     server.BaseUrl, apiKey: null!, workingDirectory: _dir, buildCommand: "dotnet build",
@@ -434,6 +436,25 @@ namespace DevMind.Core.Tests
             Assert.Equal("thinking auto-disabled (tests passed)", notes[2]);
             Assert.Equal(1, result.AutoThinkEscalations);
             Assert.Equal(1, result.AutoThinkIterations);
+        }
+
+        [Fact]
+        public async Task ModelWithNoOffSwitch_EscalatesToItsDefault_AndReturnsToTheOffEffort()
+        {
+            if (!CanRunShell) return;
+            using var server = new FakeSseServer();
+            for (int i = 0; i < 3; i++) server.SseQueue.Add(Shell("fail.txt"));
+            server.SseQueue.Add(Shell("pass.txt"));
+            server.SseQueue.Add(FakeSseServer.BuildToolCallSse("task_done", "{\"summary\":\"done\"}"));
+
+            // Muse Glimmer, think:false: effort null, off-effort from the row.
+            var result = await Run(server, effort: null, thinkingOffEffort: "low");
+
+            Assert.Null(result.Error);
+            var requests = Requests(server);
+            Assert.Equal(new[] { false, false, false, true, false }, requests.Select(Thinks));
+            // Request 4 names no word, so the model's own default (xhigh) applies.
+            Assert.Equal(new[] { "low", "low", "low", null, "low" }, requests.Select(Effort));
         }
 
         [Fact]

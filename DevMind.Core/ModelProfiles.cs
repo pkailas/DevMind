@@ -20,6 +20,14 @@
 //                                  defaults to xhigh when the kwarg is absent, and
 //                                  its server enforces an 8000-token reasoning
 //                                  budget (ceiling 12000).
+//   muse-glimmer-1.5 (llama.cpp)   accepts EXACTLY low | medium | high | xhigh and
+//                                  RAISES (HTTP 500) on anything else; defaults to
+//                                  xhigh when the kwarg is absent; and IGNORES
+//                                  enable_thinking - there is no off switch, so
+//                                  enable_thinking:false alone would run at xhigh.
+//                                  The row's ThinkingOffEffort ("low") is sent with it.
+//                                  Its servers report their own --alias ("007", ...),
+//                                  which reaches this row through modelProfileAliases.
 //
 // Neither /props nor /v1/models reports the accepted levels or the default, so the
 // facts a server cannot tell us live here, keyed by the id the server reports (the
@@ -31,6 +39,9 @@
 // AgentTaskTools.ResolveReasoningProfile):
 //   * no effort given -> send NO reasoning_effort (enable_thinking only), so the
 //     model's own default applies;
+//   * thinking off -> enable_thinking:false and no effort, EXCEPT on a row with a
+//     ThinkingOffEffort (a template with no off switch): that word goes with it on every
+//     request (LlmClient.BuildTemplateKwargs), and the [MODEL] line says so;
 //   * an effort the row does not accept -> the job start is REFUSED, naming the id
 //     and the accepted words. Never remapped silently;
 //   * an id with no row -> refused when thinking is on, and devmind.json
@@ -73,8 +84,11 @@ namespace DevMind
         /// <param name="reasoningSentBack">Whether the backend echoes reasoning back
         /// (prompt reuse). Informational.</param>
         /// <param name="reasoningBudget">The reasoning budget in force. Informational.</param>
+        /// <param name="thinkingOffEffort">The accepted word to send while thinking is off, for a
+        /// template with no off switch. Null (every other model) sends none.</param>
         public ModelProfile(string id, string name, string[] accepted, string[] sent,
-            string modelDefault, string reasoningSentBack, string reasoningBudget)
+            string modelDefault, string reasoningSentBack, string reasoningBudget,
+            string thinkingOffEffort = null)
         {
             if (string.IsNullOrWhiteSpace(id))
                 throw new ArgumentException("A profile needs the model id the server reports.", nameof(id));
@@ -96,6 +110,9 @@ namespace DevMind
             ModelDefault = modelDefault;
             ReasoningSentBack = reasoningSentBack;
             ReasoningBudget = reasoningBudget;
+            if (thinkingOffEffort != null && !Accepts(thinkingOffEffort))
+                throw new ArgumentException("The thinking-off effort must be an accepted word.", nameof(thinkingOffEffort));
+            ThinkingOffEffort = WireWord(thinkingOffEffort);
         }
 
         /// <summary>The model id this row is keyed by.</summary>
@@ -115,6 +132,11 @@ namespace DevMind
 
         /// <summary>The reasoning budget in force on this model's server. Informational.</summary>
         public string ReasoningBudget { get; }
+
+        /// <summary>The wire word sent as reasoning_effort while thinking is OFF, for a model whose
+        /// template ignores enable_thinking:false and would otherwise run at its default. Null =
+        /// the model has a real off switch, so no effort is sent.</summary>
+        public string ThinkingOffEffort { get; }
 
         /// <summary>"low, high, xhigh" - for refusal messages and tool descriptions.</summary>
         public string AcceptedList => string.Join(", ", Accepted);
@@ -163,9 +185,22 @@ namespace DevMind
             "not needed",
             "8000 tokens enforced by the server (ceiling 12000)");
 
+        /// <summary>Meta's Muse Glimmer 1.5. Template accepts exactly low | medium | high | xhigh
+        /// ("Reasoning strength" 8 / 32 / 256 / 512) and raises on anything else, defaults to
+        /// xhigh, and ignores enable_thinking: "low" is the closest thing to off.</summary>
+        public static readonly ModelProfile MuseGlimmer15 = new ModelProfile(
+            "muse-glimmer-1.5",
+            "Muse-Glimmer-1.5",
+            new[] { "low", "medium", "high", "xhigh" },
+            new[] { "low", "medium", "high", "xhigh" },
+            "xhigh",
+            "not verified",
+            "not verified",
+            thinkingOffEffort: "low");
+
         /// <summary>Every row, in the order they were added.</summary>
         public static readonly IReadOnlyList<ModelProfile> All =
-            new ModelProfile[] { Qwen4_35B_A3B, Swift_Qwen38_FlashNext };
+            new ModelProfile[] { Qwen4_35B_A3B, Swift_Qwen38_FlashNext, MuseGlimmer15 };
 
         /// <summary>The row whose <see cref="ModelProfile.Id"/> matches
         /// <paramref name="modelId"/> (case-insensitive, trimmed), or null. Aliases are NOT
@@ -355,7 +390,9 @@ namespace DevMind
         /// "[MODEL] &lt;id&gt; -&gt; profile &lt;name&gt;; effort &lt;word sent&gt;" while thinking is on,
         /// "... ; server default" when it is on with no explicit effort, and
         /// "... ; thinking off, no effort sent" when it is off (naming no word that is never
-        /// read would be worse than saying so).
+        /// read would be worse than saying so) - or, on a row with a
+        /// <see cref="ModelProfile.ThinkingOffEffort"/>, "... ; thinking cannot be turned off on
+        /// this model, effort &lt;word&gt; sent".
         ///
         /// <paramref name="configKey"/> names the devmind.json key the word came from, when it did
         /// NOT come from the request - "effort medium (devmind.json reasoningEffortByModel)" - so
@@ -368,7 +405,9 @@ namespace DevMind
             if (string.IsNullOrWhiteSpace(modelId)) return null;
             string effort;
             if (!thinking)
-                effort = "thinking off, no effort sent";
+                effort = profile?.ThinkingOffEffort == null
+                    ? "thinking off, no effort sent"
+                    : $"thinking cannot be turned off on this model, effort {profile.ThinkingOffEffort} sent";
             else if (string.IsNullOrWhiteSpace(sentWord))
                 effort = "effort server default";   // no word to name; the model's own default applies
             else

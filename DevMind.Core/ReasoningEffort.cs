@@ -9,8 +9,9 @@
 // no effort is sent are properties of its chat template - no endpoint reports them -
 // and they live in the table in ModelProfiles.cs. qwen4-35b-a3b-ultra (Strata) takes
 // only low | high | xhigh and RAISES on medium; swift-1.5-iq3_xxs (Qwen3.8
-// Flash-Next) takes low | medium | high | xhigh and sends xhigh for high. Read the
-// table, never a model's name, before reasoning about an effort value (H-84).
+// Flash-Next) takes low | medium | high | xhigh and sends xhigh for high;
+// muse-glimmer-1.5 takes all four as they are and has no off switch. Read the table,
+// never a model's name, before reasoning about an effort value (H-84).
 //
 // There is deliberately no default here. "No effort given" means send no
 // reasoning_effort at all - enable_thinking only - so the model's or server's own

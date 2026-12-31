@@ -1,5 +1,7 @@
-// File: ILlmOptions.cs  v1.3
+// File: ILlmOptions.cs  v1.4
 // Copyright (c) iOnline Consulting LLC. All rights reserved.
+
+using System.Collections.Generic;
 
 namespace DevMind
 {
@@ -29,6 +31,18 @@ namespace DevMind
         /// refuses an effort the model does not accept). Ignored when thinking is off.
         /// Default-implemented so existing option types need not change.</summary>
         string ReasoningEffort => null;
+
+        /// <summary>The word sent as reasoning_effort on every request that turns thinking OFF, for
+        /// a model whose template has no off switch (<see cref="ModelProfile.ThinkingOffEffort"/>).
+        /// Set by a caller that already resolved the model's row (a delegated job). Null (the
+        /// default) lets <see cref="LlmClient"/> find the row from the model id its startup
+        /// detection read, through <see cref="ModelProfileAliases"/>.</summary>
+        string ThinkingOffEffort => null;
+
+        /// <summary>devmind.json "modelProfileAliases", loaded once by the host, for that lookup.
+        /// Null (the default) = only an id that is itself a row matches. LlmClient never reads
+        /// the config file.</summary>
+        IDictionary<string, string> ModelProfileAliases => null;
         ContextEvictionMode ContextEviction { get; }
         int ManualContextSize { get; }
         LlmServerType ServerType { get; }
