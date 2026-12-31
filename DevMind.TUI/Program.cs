@@ -450,6 +450,9 @@ namespace DevMind
             // unrecognised value reads as none. No slash command — config-only.
             options.ReasoningEffort = ReasoningEffort.NormalizeOrNull(_config.ReasoningEffort);
 
+            // Lets LlmClient recognise a served model with no thinking off switch (Muse Glimmer).
+            options.ModelProfileAliases = _config.ModelProfileAliases;
+
             // Context file discovery.
             string devMindContext = LoadContextFile(options.WorkingDirectory);
 

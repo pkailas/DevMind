@@ -5,6 +5,7 @@
 // Mirrors CliOptions but without the CLI-specific arg parsing.
 
 using System;
+using System.Collections.Generic;
 using System.IO;
 
 namespace DevMind
@@ -60,6 +61,8 @@ namespace DevMind
         /// set from devmind.json "reasoningEffort" at startup. Null (the default) sends no
         /// reasoning_effort at all, so the model's or server's own default applies (H-84).</summary>
         public string ReasoningEffort          { get; set; } = null;
+        /// <summary>See <see cref="ILlmOptions.ModelProfileAliases"/>.</summary>
+        public IDictionary<string, string> ModelProfileAliases { get; set; }
         public ContextEvictionMode ContextEviction { get; set; } = ContextEvictionMode.Balanced;
         public int    ManualContextSize        { get; set; } = 0;
         public LlmServerType ServerType        { get; set; } = LlmServerType.LlamaServer;
