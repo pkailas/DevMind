@@ -76,6 +76,15 @@ namespace DevMind.McpServer
         /// table is looked up by. Null when the job was started inside the process (no probe ran)
         /// or the server reported nothing. A continuation inherits the parent's.</summary>
         public string? ServerModelId { get; init; }
+        /// <summary>Named backend this job runs on (devmind_task_start <c>backend</c>).
+        /// "default" is the legacy implicit backend (<c>DEVMIND_ENDPOINT</c>). Continuations
+        /// inherit it.</summary>
+        public string Backend { get; init; } = "default";
+        /// <summary>The endpoint this job's session is built against (its backend's).</summary>
+        public string BackendEndpoint { get; init; } = "";
+        /// <summary>The API key for <see cref="BackendEndpoint"/> (backend apiKey, else
+        /// <c>DEVMIND_API_KEY</c>).</summary>
+        public string BackendApiKey { get; init; } = "";
         /// <summary>H-84: the one "[MODEL] ..." line written at the top of the job's transcript -
         /// which profile the model resolved to and which effort word is going on the wire, or the
         /// warning that the model has no profile. Null when there is nothing to say (no model id
@@ -740,7 +749,8 @@ namespace DevMind.McpServer
             IReadOnlyList<McpServerConfig>? mcpServers = null, string? reasoningEffort = null,
             bool autoThink = true, bool autoExtend = true, int maxExtensions = 2,
             bool carryCutoffReasoning = true,
-            string? serverModelId = null, string? modelLine = null, DevMind.TuiConfig? config = null)
+            string? serverModelId = null, string? modelLine = null, DevMind.TuiConfig? config = null,
+            string backend = "default", string? backendEndpoint = null, string? backendApiKey = null)
         {
             // H-84: the effort this job sends. Null when thinking is off, and null when thinking
             // is on with no effort at all (per-job value, else devmind.json "reasoningEffortByModel"
@@ -775,7 +785,11 @@ namespace DevMind.McpServer
                 ReasoningEffort = effort,
                 ReasoningEffortSent = sent,
                 ServerModelId = model,
-                ModelLine = modelLine ?? DevMind.ModelProfiles.TranscriptLine(model, profile, sent, think),
+                Backend = string.IsNullOrWhiteSpace(backend) ? "default" : backend.Trim(),
+                BackendEndpoint = string.IsNullOrWhiteSpace(backendEndpoint) ? EndpointUrl : backendEndpoint.Trim(),
+                BackendApiKey = backendApiKey ?? ApiKey,
+                ModelLine = modelLine ?? DevMind.ModelProfiles.TranscriptLine(model, profile, sent, think,
+                    backend: string.IsNullOrWhiteSpace(backend) ? null : backend.Trim()),
                 AutoThink = autoThink,
                 CarryCutoffReasoning = carryCutoffReasoning,
                 AutoExtend = autoExtend,
@@ -872,6 +886,9 @@ namespace DevMind.McpServer
                 // and the same model, and devmind_task_continue does not probe again.
                 ReasoningEffortSent = parent.ReasoningEffortSent,
                 ServerModelId = parent.ServerModelId,
+                Backend = parent.Backend,
+                BackendEndpoint = parent.BackendEndpoint,
+                BackendApiKey = parent.BackendApiKey,
                 ModelLine = parent.ModelLine,
                 AutoThink = parent.AutoThink, // inherited with Think (H-58)
                 CarryCutoffReasoning = carryCutoffReasoning ?? parent.CarryCutoffReasoning, // H-71
@@ -1174,9 +1191,9 @@ namespace DevMind.McpServer
                             // -> no harness safety net, the agent runs the suite itself.
                             HarnessVerifiesTests = job.VerifyTests,
                         };
-                        session = new HeadlessSession(options, EndpointUrl, ApiKey,
+                        session = new HeadlessSession(options, job.BackendEndpoint, job.BackendApiKey,
                             job.WorkingDirectory, buildCommand: null, allowCommit: job.AllowCommit,
-                            noExecute: job.NoExecute, sessionId: job.Id);
+                            noExecute: job.NoExecute, sessionId: job.Id, backend: job.Backend);
                         job.Session = session;
                     }
                     else
@@ -1627,6 +1644,8 @@ namespace DevMind.McpServer
                     reasoning_carry_notes = r?.ReasoningCarryNotes ?? 0,
                     reasoning_carry_escalations = r?.ReasoningCarryEscalations ?? 0,
                     error = job.Error,
+                    backend = job.Backend,
+                    endpoint = job.BackendEndpoint,
                     transcript_path = r?.TranscriptPath,
                     parent_job_id = job.ParentJobId,
                     working_dir = job.WorkingDirectory,

@@ -216,7 +216,8 @@ namespace DevMind
             bool allowCommit = false,
             bool noExecute = false,
             string sessionId = null,
-            string promptFilePath = null)
+            string promptFilePath = null,
+            string backend = null)
         {
             _options = options;
             _jobThinks = options.ShowLlmThinking;
@@ -273,7 +274,7 @@ namespace DevMind
                     var cfg = TuiConfig.Load();
                     if (cfg.TrainingLogEnabled && !string.IsNullOrWhiteSpace(cfg.TrainingLogFolder))
                         trainingLogger = new JsonlTrainingLogger(
-                            () => sessionId, true, cfg.TrainingLogFolder);
+                            () => sessionId, true, cfg.TrainingLogFolder, backend);
                     else if (cfg.TrainingLogEnabled)
                         Console.Error.WriteLine(
                             "[HeadlessSession] trainingLogEnabled is true but trainingLogFolder " +

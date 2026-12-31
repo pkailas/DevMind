@@ -58,9 +58,11 @@ namespace DevMind
         /// Absolute folder for JSONL files. Required when <paramref name="enabled"/> is true;
         /// set an explicit absolute path in <c>devmind.json</c> (or <c>shell.json</c>).
         /// </param>
-        public JsonlTrainingLogger(Func<string> sessionIdProvider, bool enabled, string logFolder = null)
+        public JsonlTrainingLogger(Func<string> sessionIdProvider, bool enabled, string logFolder = null,
+            string backend = null)
         {
             _sessionIdProvider = sessionIdProvider ?? throw new ArgumentNullException(nameof(sessionIdProvider));
+            Backend = backend;
             if (enabled && string.IsNullOrWhiteSpace(logFolder))
                 throw new ArgumentException(
                     "trainingLogFolder is not configured. Set an explicit absolute path in devmind.json (or shell.json); " +
@@ -69,6 +71,10 @@ namespace DevMind
             _folder = logFolder;
             Enabled = enabled;
         }
+
+        /// <summary>Named backend the session ran on ("default" = the legacy implicit
+        /// endpoint). Written into every entry as <c>backend</c>.</summary>
+        public string Backend { get; set; }
 
         private bool _enabled;
 
@@ -179,6 +185,7 @@ namespace DevMind
                     SummaryContext = data.SummaryContext,
                     Metrics = data.Metrics,
                     Outcome = data.Outcome,
+                    Backend = Backend,
                 };
 
                 if (!_systemPromptLogged && data.SystemPrompt != null)
@@ -430,6 +437,9 @@ namespace DevMind
 
             [JsonProperty("outcome")]
             public TurnOutcome Outcome { get; set; }
+
+            [JsonProperty("backend", NullValueHandling = NullValueHandling.Ignore)]
+            public string Backend { get; set; }
 
             // No quality_flag. It was hardcoded null at write time, had no producer and no
             // reader anywhere in the tree, and was null in every one of 15,135 corpus records —

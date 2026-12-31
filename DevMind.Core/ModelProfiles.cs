@@ -310,23 +310,24 @@ namespace DevMind
                    $"Nothing is remapped - {fix}";
         }
 
-        /// <summary>Refusal: thinking was asked for on a model with no row.</summary>
-        public static string UnknownProfileError(string modelId)
+        /// <summary>Refusal: thinking was asked for on a model with no row. <paramref name="backend"/>
+        /// names the chosen backend so the refusal says which server's model has no row;
+        /// null (legacy / in-process) keeps the original wording.</summary>
+        public static string UnknownProfileError(string modelId, string backend = null)
         {
+            string prefix = !string.IsNullOrWhiteSpace(backend)
+                && !string.Equals(backend, "default", StringComparison.OrdinalIgnoreCase)
+                ? $"backend '{backend}': " : "";
             if (string.IsNullOrWhiteSpace(modelId))
-            {
-                // No id to key anything on, so the alias advice cannot be written out: putting the
-                // placeholder inside the JSON example would tell the operator to add an alias for
-                // "(the server reported no model id)". The way out is to make the server report one.
-                return "no reasoning profile for model '(the server reported no model id)': there is no " +
+                return prefix + "no reasoning profile for model '(the server reported no model id)': there is no " +
                        "id to add a row for or to alias, so check what the server reports (/v1/models " +
                        "id, else /props model_alias), or start with think:false";
-            }
-
             string id = Display(modelId);
-            return $"no reasoning profile for model '{id}': add one to ModelProfiles, map it with " +
+            return prefix + $"no reasoning profile for model '{id}': add one to ModelProfiles, map it with " +
                    $"devmind.json \"modelProfileAliases\": {{\"{id}\": \"<known id>\"}}, or start with think:false";
         }
+
+
 
         /// <summary>The one job-start transcript line when thinking is OFF on a model with no
         /// row: allowed (enable_thinking:false only), but said out loud.</summary>
@@ -362,7 +363,7 @@ namespace DevMind
         /// <see cref="RequestSource"/>) leaves the line as it was. Null when the server reported no
         /// model id, so there is nothing to key a row on.</summary>
         public static string TranscriptLine(string modelId, ModelProfile profile, string sentWord,
-            bool thinking = true, string configKey = null)
+            bool thinking = true, string configKey = null, string backend = null)
         {
             if (string.IsNullOrWhiteSpace(modelId)) return null;
             string effort;
@@ -375,7 +376,24 @@ namespace DevMind
                     + (string.IsNullOrWhiteSpace(configKey) || configKey == RequestSource
                         ? ""
                         : $" (devmind.json {configKey.Trim()})");
-            return $"[MODEL] {modelId.Trim()} -> profile {(profile == null ? "<none>" : profile.Name)}; {effort}";
+            string line = $"[MODEL] {modelId.Trim()} -> profile {(profile == null ? "<none>" : profile.Name)}; {effort}";
+            // Named backends name themselves; the legacy implicit backend keeps the old line.
+            if (!string.IsNullOrWhiteSpace(backend)
+                && !string.Equals(backend, "default", StringComparison.OrdinalIgnoreCase))
+                line += $" (backend: {backend.Trim()})";
+            return line;
+        }
+
+        /// <summary>Backend-aware variant of <see cref="UnknownProfileWarning"/>: prefixes the
+        /// backend name when it is a named (non-default) backend; otherwise identical.</summary>
+        public static string UnknownProfileWarning(string modelId, string backend = null)
+        {
+            string warning = UnknownProfileWarning(modelId);
+            if (!string.IsNullOrWhiteSpace(backend)
+                && !string.Equals(backend, "default", StringComparison.OrdinalIgnoreCase)
+                && warning != null)
+                return warning + $" (backend: {backend.Trim()})";
+            return warning;
         }
     }
 }

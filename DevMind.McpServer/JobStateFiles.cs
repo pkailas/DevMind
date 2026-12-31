@@ -36,6 +36,8 @@ namespace DevMind.McpServer
         public string? WorkingDir { get; init; }
         public string? TranscriptPath { get; init; }
         public string? ParentJobId { get; init; }
+        public string? Backend { get; init; }
+        public string? Endpoint { get; init; }
         public string? Error { get; init; }
         /// <summary>The waiting_for object as written (null when not waiting).</summary>
         public JsonElement? WaitingFor { get; init; }
@@ -80,6 +82,8 @@ namespace DevMind.McpServer
                     working_dir = job.WorkingDirectory,
                     transcript_path = job.TranscriptPath,
                     parent_job_id = job.ParentJobId,
+                    backend = job.Backend,
+                    endpoint = job.BackendEndpoint,
                     error = job.Error,
                     waiting_for = job.WaitingFor?.Payload(),
                 });
@@ -154,6 +158,8 @@ namespace DevMind.McpServer
                         WorkingDir = Str("working_dir"),
                         TranscriptPath = Str("transcript_path"),
                         ParentJobId = Str("parent_job_id"),
+                        Backend = Str("backend"),
+                        Endpoint = Str("endpoint"),
                         Error = Str("error"),
                         WaitingFor = root.TryGetProperty("waiting_for", out var w) && w.ValueKind == JsonValueKind.Object
                             ? w.Clone() : null,

@@ -14,10 +14,18 @@ using System.Text.Json.Serialization;
 
 namespace DevMind
 {
-    /// <summary>
-    /// Global configuration for DevMind.TUI, persisted to
-    /// %APPDATA%\devmind\devmind.json with atomic write-back.
-    /// </summary>
+    /// <summary>One named model backend in devmind.json "backends". <see cref="Endpoint"/>
+    /// is the OpenAI-compatible /v1 base; <see cref="ApiKey"/> is optional and falls
+    /// back to <c>DEVMIND_API_KEY</c> when blank.</summary>
+    public sealed class BackendConfig
+    {
+        [JsonPropertyName("endpoint")]
+        public string Endpoint { get; set; } = "";
+
+        [JsonPropertyName("apiKey")]
+        public string ApiKey { get; set; } = "";
+    }
+
     public sealed class TuiConfig
     {
         private const string ConfigFileName = "devmind.json";
@@ -187,6 +195,20 @@ namespace DevMind
         [JsonPropertyName("mcpServers")]
         public JsonObject McpServers { get; set; } = null;
 
+        /// <summary>Named model backends (devmind_task_start <c>backend</c>): a case-insensitive
+        /// name mapped to a model-server endpoint (and an optional apiKey). Null (absent) or
+        /// empty means today's single implicit backend — <c>DEVMIND_ENDPOINT</c> /
+        /// <c>DEVMIND_API_KEY</c>, reported as "default". Read at job start, not process
+        /// start, so edits take effect without restarting the MCP server.</summary>
+        [JsonPropertyName("backends")]
+        public Dictionary<string, BackendConfig> Backends { get; set; } = null;
+
+        /// <summary>The backend used when devmind_task_start omits <c>backend</c> while
+        /// <see cref="Backends"/> is present. Missing or naming an unknown backend refuses
+        /// such starts (listing the configured names) rather than silently picking one.</summary>
+        [JsonPropertyName("defaultBackend")]
+        public string DefaultBackend { get; set; } = null;
+
         // Path derived from DevMindPaths (single source of truth for the
         // %APPDATA%\devmind state directory) so it cannot drift from the
         // machine-level memory layer's directory.
@@ -347,6 +369,28 @@ namespace DevMind
                 if (root.TryGetProperty("mcpServers", out var mcp) && mcp.ValueKind == JsonValueKind.Object)
                     config.McpServers = JsonNode.Parse(mcp.GetRawText()) as JsonObject;
 
+                if (root.TryGetProperty("backends", out var backends) && backends.ValueKind == JsonValueKind.Object)
+                {
+                    var parsed = new Dictionary<string, BackendConfig>(StringComparer.OrdinalIgnoreCase);
+                    foreach (var prop in backends.EnumerateObject())
+                    {
+                        if (prop.Value.ValueKind != JsonValueKind.Object) continue;
+                        string name = prop.Name.Trim();
+                        if (name.Length == 0) continue;
+                        string endpoint = prop.Value.TryGetProperty("endpoint", out var ep)
+                            && ep.ValueKind == JsonValueKind.String ? (ep.GetString() ?? "").Trim() : "";
+                        if (string.IsNullOrWhiteSpace(endpoint)) continue;
+                        string apiKey = prop.Value.TryGetProperty("apiKey", out var ak)
+                            && ak.ValueKind == JsonValueKind.String ? ak.GetString() ?? "" : "";
+                        parsed[name] = new BackendConfig { Endpoint = endpoint, ApiKey = apiKey };
+                    }
+                    if (parsed.Count > 0)
+                        config.Backends = parsed;
+                }
+
+                if (root.TryGetProperty("defaultBackend", out var db) && db.ValueKind == JsonValueKind.String)
+                    config.DefaultBackend = db.GetString()?.Trim();
+
                 if (root.TryGetProperty("sqlConnections", out var sc) && sc.ValueKind == JsonValueKind.Object)
                 {
                     foreach (var prop in sc.EnumerateObject())
@@ -356,9 +400,12 @@ namespace DevMind
                     }
                 }
             }
-            catch
+            catch (Exception ex)
             {
-                // Silently ignore parse errors — return defaults.
+                // Unreadable/invalid JSON behaves as "backends absent" (defaults), but
+                // say so once on stderr rather than silently — the existing failure
+                // policy for the other fields is defaults, not a refusal.
+                Console.Error.WriteLine($"[devmind.json] Warning: could not parse {path}: {ex.Message} — using defaults.");
             }
 
             return config;

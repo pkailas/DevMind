@@ -75,6 +75,111 @@ namespace DevMind.McpServer
         internal const int MaxDepthCeiling = 200;
         internal const int MaxDepthDefault = 40;
 
+        /// <summary>Resolved backend for one job start: name, endpoint, apiKey.</summary>
+        internal sealed class ResolvedBackend
+        {
+            public string Name { get; init; } = "default";
+            public string Endpoint { get; init; } = "";
+            public string ApiKey { get; init; } = "";
+        }
+
+        /// <summary>
+        /// Resolves devmind_task_start's <c>backend</c> against the config read at this
+        /// start. No "backends" (or empty) = today's behaviour exactly: the implicit
+        /// "default" backend on <c>DEVMIND_ENDPOINT</c> (or the http://127.0.0.1:8080/v1
+        /// fallback), <c>DEVMIND_API_KEY</c> — and a <c>backend</c> argument is refused
+        /// ("no backends configured"). With "backends" present: an argument must name
+        /// one (case-insensitive); without one, <c>defaultBackend</c> must name one —
+        /// missing/unknown refuses, listing the configured names. Pure, for tests.
+        /// </summary>
+        internal static ResolvedBackend? ResolveBackend(string? requested, DevMind.TuiConfig config, out string? error)
+        {
+            error = null;
+            bool hasBackends = config?.Backends is { Count: > 0 };
+            if (!hasBackends)
+            {
+                if (!string.IsNullOrWhiteSpace(requested))
+                {
+                    error = $"backend '{requested}' — no backends configured in devmind.json.";
+                    return null;
+                }
+                string? endpoint = Environment.GetEnvironmentVariable("DEVMIND_ENDPOINT")?.Trim();
+                return new ResolvedBackend
+                {
+                    Name = "default",
+                    Endpoint = string.IsNullOrEmpty(endpoint) ? "http://127.0.0.1:8080/v1" : endpoint,
+                    ApiKey = Environment.GetEnvironmentVariable("DEVMIND_API_KEY") ?? "",
+                };
+            }
+
+            string names = string.Join(", ", config!.Backends.Keys);
+            if (!string.IsNullOrWhiteSpace(requested))
+            {
+                if (config.Backends.TryGetValue(requested.Trim(), out var cfg)
+                    && !string.IsNullOrWhiteSpace(cfg.Endpoint))
+                    return new ResolvedBackend
+                    {
+                        Name = cfgName(config.Backends, requested.Trim()),
+                        Endpoint = cfg.Endpoint,
+                        ApiKey = string.IsNullOrWhiteSpace(cfg.ApiKey)
+                            ? Environment.GetEnvironmentVariable("DEVMIND_API_KEY") ?? "" : cfg.ApiKey,
+                    };
+                error = $"backend '{requested}' is not configured — configured backends: {names}.";
+                return null;
+            }
+            if (!string.IsNullOrWhiteSpace(config.DefaultBackend)
+                && config.Backends.TryGetValue(config.DefaultBackend.Trim(), out var def)
+                && !string.IsNullOrWhiteSpace(def.Endpoint))
+                return new ResolvedBackend
+                {
+                    Name = cfgName(config.Backends, config.DefaultBackend.Trim()),
+                    Endpoint = def.Endpoint,
+                    ApiKey = string.IsNullOrWhiteSpace(def.ApiKey)
+                        ? Environment.GetEnvironmentVariable("DEVMIND_API_KEY") ?? "" : def.ApiKey,
+                };
+            error = string.IsNullOrWhiteSpace(config.DefaultBackend)
+                ? $"no backend given and \"defaultBackend\" is not set in devmind.json — configured backends: {names}. Pass backend explicitly."
+                : $"\"defaultBackend\" '{config.DefaultBackend}' is not a configured backend — configured backends: {names}.";
+            return null;
+        }
+
+        /// <summary>The configured key's spelling (case-insensitive lookup, canonical case out).</summary>
+        private static string cfgName(Dictionary<string, DevMind.BackendConfig> backends, string key)
+        {
+            foreach (string k in backends.Keys)
+                if (string.Equals(k, key, StringComparison.OrdinalIgnoreCase)) return k;
+            return key;
+        }
+
+        /// <summary>Name-presence check for devmind_task_continue against a FRESH config
+        /// read. A continued job always runs on the endpoint + apiKey it STARTED on
+        /// (parent.BackendEndpoint / parent.BackendApiKey) — the conversation belongs
+        /// to that server and model — so this check never returns endpoint/apiKey and
+        /// the continue's health probe targets the stored endpoint, not a fresh
+        /// config value. Only the NAME is re-checked: when "backends" is present, a
+        /// named backend that has been removed is refused, naming it. The implicit
+        /// "default" backend (jobs started with no backends block) is exempt: it
+        /// ALWAYS continues on its stored endpoint, even after a "backends" block
+        /// is added — even if a backend literally named "default" is now defined,
+        /// the stored endpoint still wins. Returns true when the continue may
+        /// proceed; false with an error naming the missing backend.</summary>
+        internal static bool ResolveInheritedBackend(string backend, DevMind.TuiConfig config, out string? error)
+        {
+            error = null;
+            if (string.Equals(backend, "default", StringComparison.OrdinalIgnoreCase))
+                return true;
+            if (config?.Backends is { Count: > 0 })
+            {
+                if (config.Backends.TryGetValue(backend, out var cfg)
+                    && !string.IsNullOrWhiteSpace(cfg.Endpoint))
+                    return true;
+                error = $"backend '{backend}' was removed from devmind.json \"backends\" — configured backends: " +
+                        string.Join(", ", config.Backends.Keys) + ". Start a fresh task on a configured backend.";
+                return false;
+            }
+            return true;
+        }
+
         /// <summary>
         /// Resolves a caller-supplied <c>max_depth</c> into the supported range. Out-of-range
         /// values are CLAMPED, never rejected — a caller that has always passed 500 must keep
@@ -132,7 +237,10 @@ namespace DevMind.McpServer
             "timeout_minutes is a STALL timeout (default 10: cancelled only after that long with no " +
             "progress), not a wall-clock limit - a job that keeps progressing is never killed for taking long. " +
             "mcp_servers gives the agent tools from external MCP servers configured in devmind.json " +
-            "(named mcp__<server>__<tool>); the result's \"mcp\" section says which started.")]
+            "(named mcp__<server>__<tool>); the result's \"mcp\" section says which started. " +
+            "backend names a model server from devmind.json \"backends\" (e.g. \"007\" or \"strata\"); " +
+            "omit it to use \"defaultBackend\" when backends are configured, or the implicit \"default\" " +
+            "backend (DEVMIND_ENDPOINT) when they are not. The response echoes the resolved backend and endpoint.")]
         public async Task<string> TaskStart(
             [Description("The task brief: goal, relevant files, constraints, and how to verify success.")] string prompt,
             [Description("Absolute path of the directory the agent operates in (its sandbox).")] string working_dir,
@@ -151,6 +259,7 @@ namespace DevMind.McpServer
             [Description("When the job reaches max_depth while still converging (a failure resolved, or a green build/test after a change, at least 3 changes in the last 30 iterations, no repeating failure, context below the guard limit), raise its cap in place instead of stopping: same conversation, no context reset, no finish-up directive at the old cap (default true). Each extension adds max_depth/2 (at least 10) and may take the cap past 200. devmind_task_status shows effective_max_depth and depth_extensions_used; devmind_task_result lists depth_extensions. A caller override steer resets the convergence window (progress before the redirect no longer counts) but leaves extension on. false = a fixed cap. Continuations inherit this setting.")] bool? auto_extend = null,
             [Description("Most auto-extensions per job turn (default 2, range 0-10). Continuations inherit this setting.")] int? max_extensions = null,
             [Description(CarryCutoffReasoningDescription)] bool? carry_cutoff_reasoning = null,
+            [Description("Named model backend from devmind.json \"backends\" (case-insensitive, e.g. \"007\" or \"strata\"). Omit to use \"defaultBackend\" when backends are configured; with no \"backends\" block the job uses the implicit \"default\" backend (DEVMIND_ENDPOINT). An unknown name refuses the start, listing the configured names; with no backends configured, any backend argument refuses. The chosen backend's model id drives the reasoning-profile resolution and its endpoint/apiKey drive the job's requests. The resolved backend and endpoint are echoed in this response and in devmind_task_status / devmind_task_result / devmind_task_list. Continuations inherit the parent job's backend (no override).")] string? backend = null,
             CancellationToken cancellationToken = default)
         {
             return await TracedAsync("devmind_task_start", null, async () =>
@@ -177,9 +286,13 @@ namespace DevMind.McpServer
                     || !string.IsNullOrWhiteSpace(reasoning_effort);
 
                 // devmind.json is read ONCE per start and passed down: the effort default, the
-                // profile aliases and the wire-word mapping all read it, and a start used to load
-                // the file up to three times (review job-50).
+                // profile aliases, the wire-word mapping and the backend all read it, and a
+                // start used to load the file up to three times (review job-50).
                 DevMind.TuiConfig config = DevMind.TuiConfig.Load();
+
+                ResolvedBackend? resolvedBackend = ResolveBackend(backend, config, out string? backendError);
+                if (resolvedBackend == null)
+                    return Err(backendError!);
 
                 string? effortError = ResolveReasoningEffort(
                     reasoning_effort, config, out string? effort, out string? effortSource);
@@ -201,8 +314,11 @@ namespace DevMind.McpServer
 
                 // Fail fast when the model server is down — better than a queued job that
                 // dies minutes later. The same probe reads the model id (H-84) - the key the
-                // reasoning-profile table is looked up by - so no second probe is added.
-                (string? health, string? modelId) = await ProbeModelServerAsync(cancellationToken).ConfigureAwait(false);
+                // reasoning-profile table is looked up by - so no second probe is added. It
+                // probes the CHOSEN backend's endpoint, so the profile lookup runs against
+                // that backend's model id.
+                (string? health, string? modelId) = await ProbeModelServerAsync(
+                    resolvedBackend.Endpoint, resolvedBackend.Name, cancellationToken).ConfigureAwait(false);
                 if (health != null)
                     return Err(health);
 
@@ -213,7 +329,7 @@ namespace DevMind.McpServer
                 // after the probe, and an explicit reasoning_effort beats every config default.
                 string? profileError = ResolveReasoningProfile(
                     modelId, effort, effortSource, thinking, config,
-                    out string? modelLine, out string? jobEffort);
+                    out string? modelLine, out string? jobEffort, backend: resolvedBackend.Name);
                 if (profileError != null)
                     return Err(profileError);
 
@@ -241,7 +357,10 @@ namespace DevMind.McpServer
                     autoThink: auto_think ?? true,
                     autoExtend: auto_extend ?? true,
                     maxExtensions: Math.Clamp(max_extensions ?? 2, 0, 10),
-                    carryCutoffReasoning: carry_cutoff_reasoning ?? true);
+                    carryCutoffReasoning: carry_cutoff_reasoning ?? true,
+                    backend: resolvedBackend.Name,
+                    backendEndpoint: resolvedBackend.Endpoint,
+                    backendApiKey: resolvedBackend.ApiKey);
 
                 const string startHint =
                     "Poll devmind_task_status with this job_id; fetch devmind_task_result when done.";
@@ -252,7 +371,8 @@ namespace DevMind.McpServer
                         job_id = job.Id,
                         state = "queued",
                         queue_position = _jobs.QueuePosition(job),
-                        endpoint = _jobs.EndpointUrl,
+                        backend = job.Backend,
+                        endpoint = job.BackendEndpoint,
                         max_depth = maxDepth,
                         reasoning_effort = job.ReasoningEffort,
                         hint = startHint,
@@ -262,7 +382,8 @@ namespace DevMind.McpServer
                         job_id = job.Id,
                         state = "queued",
                         queue_position = _jobs.QueuePosition(job),
-                        endpoint = _jobs.EndpointUrl,
+                        backend = job.Backend,
+                        endpoint = job.BackendEndpoint,
                         max_depth = maxDepth,
                         reasoning_effort = job.ReasoningEffort,
                         max_depth_notice = depthNotice,
@@ -280,7 +401,9 @@ namespace DevMind.McpServer
             "A conversation is a chain: always continue its NEWEST job_id. Conversations expire " +
             "after ~60 minutes idle — after that, start a fresh task with a continuation brief. " +
             "timeout_minutes is a STALL timeout (default 10: cancelled only after that long with no " +
-            "progress), not a wall-clock limit - a continuation that keeps progressing is never killed for taking long.")]
+            "progress), not a wall-clock limit - a continuation that keeps progressing is never killed for taking long. " +
+            "The continuation inherits the parent job's backend (no override in this version); if that backend has " +
+            "been removed from devmind.json \"backends\", the continue is refused, naming the missing backend.")]
         public async Task<string> TaskContinue(
             [Description("The job_id of the finished task to resume (the newest in its chain).")] string job_id,
             [Description("Instruction for the resumed agent. Default: 'Continue the task from where you left off.'")] string? prompt = null,
@@ -301,10 +424,27 @@ namespace DevMind.McpServer
                 if (baseline != "before-run" && baseline != "off")
                     return Err($"test_baseline must be \"before-run\" or \"off\" (got \"{test_baseline}\").");
 
+                // The parent's backend NAME is re-checked against a FRESH config read
+                // (edits take effect without restarting the server): if it was removed
+                // from "backends", the continue is refused naming the missing backend.
+                // The endpoint + apiKey are NOT re-resolved — the continuation stays
+                // on the endpoint + apiKey it STARTED on (parent.BackendEndpoint /
+                // parent.BackendApiKey), so the health probe targets that stored
+                // endpoint, and _jobs.Continue copies those stored values onto the
+                // new job and the reused session. Legacy "default" jobs are exempt
+                // from the name check (see ResolveInheritedBackend).
+                var parent = _jobs.Get(job_id);
+                if (parent == null)
+                    return Err($"Unknown job_id: {job_id}.");
+                if (!ResolveInheritedBackend(parent.Backend, DevMind.TuiConfig.Load(), out string? inheritedError))
+                    return Err(inheritedError!);
+
                 // H-84: reachability only. The continuation inherits the parent's model id, its
                 // resolved effort and its [MODEL] line - the profile was validated when the task
                 // started, and the conversation runs on the same server and the same model.
-                (string? health, _) = await ProbeModelServerAsync(cancellationToken, resolveModelId: false).ConfigureAwait(false);
+                // The probe targets the parent's STORED endpoint.
+                (string? health, _) = await ProbeModelServerAsync(
+                    parent.BackendEndpoint, parent.Backend, cancellationToken, resolveModelId: false).ConfigureAwait(false);
                 if (health != null)
                     return Err(health);
 
@@ -336,6 +476,8 @@ namespace DevMind.McpServer
                         parent_job_id = job_id,
                         state = "queued",
                         queue_position = _jobs.QueuePosition(job),
+                        backend = job.Backend,
+                        endpoint = job.BackendEndpoint,
                         max_depth = maxDepth,
                         hint = continueHint,
                     }
@@ -345,6 +487,8 @@ namespace DevMind.McpServer
                         parent_job_id = job_id,
                         state = "queued",
                         queue_position = _jobs.QueuePosition(job),
+                        backend = job.Backend,
+                        endpoint = job.BackendEndpoint,
                         max_depth = maxDepth,
                         max_depth_notice = depthNotice,
                         hint = continueHint,
@@ -355,7 +499,7 @@ namespace DevMind.McpServer
         [McpServerTool(Name = "devmind_task_status")]
         [Description(
             "Check a delegated DevMind task: state (queued/running/done/needs_input/stopped_incomplete/" +
-            "failed/cancelled), elapsed time, queue position, and the live tail of the agent's transcript. " +
+            "failed/cancelled), backend and endpoint, elapsed time, queue position, and the live tail of the agent's transcript. " +
             "stopped_incomplete means the job finished but its work is NOT trustworthy as-is (hit " +
             "the iteration cap mid-task, thrashed on a repeating failure, ended on a narration-only reply " +
             "without calling task_done — ended_without_task_done, build/test verification " +
@@ -431,6 +575,8 @@ namespace DevMind.McpServer
             {
                 job_id = job.Id,
                 state = DisplayState(job),
+                backend = job.Backend,
+                endpoint = job.BackendEndpoint,
                 incomplete_reasons = job.IsIncomplete ? job.IncompleteReasons() : null,
                 self_report_note = job.SelfReportNote,
                 max_depth = job.MaxDepth,
@@ -450,8 +596,8 @@ namespace DevMind.McpServer
 
         [McpServerTool(Name = "devmind_task_list")]
         [Description(
-            "List DevMind delegated tasks: every job known to the running server (id, state, prompt " +
-            "snippet, timings, whether its conversation can still be continued), the queued, running and " +
+            "List DevMind delegated tasks: every job known to the running server (id, state, backend, " +
+            "endpoint, prompt snippet, timings, whether its conversation can still be continued), the queued, running and " +
             "retained jobs of every OTHER DevMind server process on this machine (other_process true, " +
             "owner_pid; \"orphaned\" = its server exited before it finished), plus recent transcript " +
             "files on disk, which survive server restarts. Call this FIRST in a new conversation to " +
@@ -463,6 +609,8 @@ namespace DevMind.McpServer
             {
                 job_id = j.Id,
                 state = DisplayState(j),
+                backend = j.Backend,
+                endpoint = j.BackendEndpoint,
                 prompt_snippet = Snippet(j.Prompt, 120),
                 working_dir = j.WorkingDirectory,
                 queued_at_utc = j.QueuedAtUtc.ToString("yyyy-MM-dd HH:mm:ss"),
@@ -486,6 +634,8 @@ namespace DevMind.McpServer
             {
                 job_id = r.JobId,
                 state = r.EffectiveState,
+                backend = r.Backend,
+                endpoint = r.Endpoint,
                 prompt_snippet = r.PromptSnippet,
                 working_dir = r.WorkingDir,
                 queued_at_utc = r.QueuedUtc,
@@ -536,7 +686,7 @@ namespace DevMind.McpServer
         [Description(
             "Fetch the result of a finished DevMind task: the agent's final answer, the action " +
                 "journal (every file changed, shell command run, build/test outcome — review it like a " +
-             "junior developer's PR), and the transcript file path. Token usage for the job's own " +
+             "junior developer's PR), the backend and endpoint it ran on, and the transcript file path. Token usage for the job's own " +
              "model requests: tokens_in_total (full prompt size, cached + new — what an API bill counts), " +
              "tokens_in_new (freshly processed only; null when the server gave no cached/new split, " +
              "partial sum with tokens_in_new_partial true when it did so for only some requests), " +
@@ -574,6 +724,8 @@ namespace DevMind.McpServer
             {
                 job_id = job.Id,
                 state = DisplayState(job),
+                backend = job.Backend,
+                endpoint = job.BackendEndpoint,
                 incomplete_reasons = job.IsIncomplete ? job.IncompleteReasons() : null,
                 self_report_note = job.SelfReportNote,
                 answer = r?.Answer ?? "",
@@ -770,9 +922,9 @@ namespace DevMind.McpServer
         /// <param name="resolveModelId">False for a continuation, which inherits the parent's
         /// model id and must not pay for a second read.</param>
         private async Task<(string? Error, string? ModelId)> ProbeModelServerAsync(
-            CancellationToken ct, bool resolveModelId = true)
+            string endpoint, string backend, CancellationToken ct, bool resolveModelId = true)
         {
-            string root = _jobs.EndpointUrl.TrimEnd('/');
+            string root = endpoint.TrimEnd('/');
             string url = root.EndsWith("/v1", StringComparison.OrdinalIgnoreCase)
                 ? root + "/models"
                 : root + "/v1/models";
@@ -781,14 +933,15 @@ namespace DevMind.McpServer
             {
                 using var response = await _http.GetAsync(url, ct).ConfigureAwait(false);
                 if (!response.IsSuccessStatusCode)
-                    return ($"Model server at {_jobs.EndpointUrl} answered {(int)response.StatusCode} — is the right model loaded?", null);
+                    return ($"Model server at {endpoint} answered {(int)response.StatusCode} — is the right model loaded? (backend '{backend}')", null);
                 string body = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
                 if (resolveModelId) modelId = ReadModelId(body);
             }
             catch (Exception ex)
             {
-                return ($"Model server unreachable at {_jobs.EndpointUrl} ({ex.Message}). " +
-                        "Start it (e.g. llm-launchers\\start-qwen36-mtp-fast.bat) or set DEVMIND_ENDPOINT.", null);
+                return ($"Model server unreachable at {endpoint} ({ex.Message}). " +
+                        $"Start it (e.g. llm-launchers\\start-qwen36-mtp-fast.bat) or fix the endpoint for backend '{backend}' " +
+                        "in devmind.json \"backends\" (or set DEVMIND_ENDPOINT for the implicit default backend).", null);
             }
 
             if (resolveModelId && string.IsNullOrWhiteSpace(modelId))
@@ -942,7 +1095,7 @@ namespace DevMind.McpServer
         /// </summary>
         internal static string? ResolveReasoningProfile(
             string? modelId, string? requestedOrConfigured, string? source, bool thinking,
-            DevMind.TuiConfig config, out string? modelLine, out string? effectiveEffort)
+            DevMind.TuiConfig config, out string? modelLine, out string? effectiveEffort, string? backend = null)
         {
             DevMind.ModelProfile profile = DevMind.ModelProfiles.Find(modelId, config?.ModelProfileAliases);
             modelLine = null;
@@ -956,13 +1109,13 @@ namespace DevMind.McpServer
                 // the word would never be sent, and refusing a think:false job over a word that is
                 // not going anywhere would be noise.
                 modelLine = profile == null
-                    ? DevMind.ModelProfiles.UnknownProfileWarning(modelId)
-                    : DevMind.ModelProfiles.TranscriptLine(modelId, profile, null, thinking: false);
+                    ? DevMind.ModelProfiles.UnknownProfileWarning(modelId, backend)
+                    : DevMind.ModelProfiles.TranscriptLine(modelId, profile, null, thinking: false, backend: backend);
                 return null;
             }
 
             if (profile == null)
-                return DevMind.ModelProfiles.UnknownProfileError(modelId);
+                return DevMind.ModelProfiles.UnknownProfileError(modelId, backend);
 
             string? effort = requestedOrConfigured;
             string? effortSource = source;
@@ -991,7 +1144,7 @@ namespace DevMind.McpServer
             effectiveEffort = effort;
             modelLine = DevMind.ModelProfiles.TranscriptLine(
                 modelId, profile, DevMind.ModelProfiles.WireWord(profile, effort), thinking: true,
-                configKey: effortSource);
+                configKey: effortSource, backend: backend);
             return null;
         }
 
@@ -1136,6 +1289,8 @@ namespace DevMind.McpServer
             {
                 job_id = r.JobId,
                 state,
+                backend = r.Backend,
+                endpoint = r.Endpoint,
                 other_process = true,
                 owner_pid = r.Pid,
                 queue_position = (int?)null,
