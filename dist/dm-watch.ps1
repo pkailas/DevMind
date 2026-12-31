@@ -1,114 +1,354 @@
 ﻿# ── dm-watch: live terminal view of DevMind delegated tasks ──────────────────
-# Tails the newest task transcript in %TEMP%\devmind\tasks and automatically
-# switches when a new job starts. Works because HeadlessSession streams the
-# transcript to disk live (FileShare.Read) as of 1.0.303 — on older builds the
-# file only appears when the job finishes.
 #
-#   dm-watch            follow the newest job (and every job after it)
-#   Ctrl+C              stop watching (does not affect the running job)
+#   dm-watch                        follow one running job to its end, then the next one;
+#                                   other jobs starting/finishing show as one-line notices
+#   dm-watch -Job job-141           only that job; exits when it ends (or at once if it has)
+#   dm-watch -Slot 2 [-Backend 007] only the jobs on that slot (slots count from 0)
+#   dm-watch -Grid [-Backend 007]   one Windows Terminal window, one pane per slot (max 8)
+#   Ctrl+C                          stop watching (never affects the running jobs)
+#
+# -Backend defaults to "defaultBackend" in devmind.json. -TasksDir and -ConfigPath
+# point at another tasks folder / devmind.json (used for testing).
+#
+# A job is running while its marker _active_<job_id>.json exists and the marker's process
+# is alive. The server writes the marker, streams the transcript, deletes the marker and
+# only then writes <job_id>.result.json.
+#
+# Keep this file UTF-8 WITH BOM: Windows PowerShell 5.1 misreads the box characters without it.
 
-$dir = Join-Path $env:TEMP 'devmind\tasks'
+[CmdletBinding(PositionalBinding = $false)]
+param(
+    [string]$Job,
+    [int]$Slot = -1,
+    [string]$Backend,
+    [switch]$Grid,
+    [string]$TasksDir,
+    [string]$ConfigPath
+)
 
-Write-Host "dm-watch — following DevMind task transcripts in $dir" -ForegroundColor Cyan
-Write-Host "Ctrl+C to stop (the task keeps running).`n" -ForegroundColor DarkGray
+$tasks = if ($TasksDir) { $TasksDir }
+         elseif ($env:DEVMIND_TASKS_DIR) { $env:DEVMIND_TASKS_DIR }
+         else { Join-Path $env:TEMP 'devmind\tasks' }
+$config = if ($ConfigPath) { $ConfigPath }
+          elseif ($env:DEVMIND_GLOBAL_DIR) { Join-Path $env:DEVMIND_GLOBAL_DIR 'devmind.json' }
+          else { Join-Path $env:APPDATA 'devmind\devmind.json' }
 
-# _active_<job_id>.json exists exactly while that job is executing (written/removed by
-# the MCP server; one per job since H-66 — older servers wrote a single _active.json,
-# which the filter below still matches). Its pid tells us whether a leftover is stale.
-function Get-ActiveState {
-    $markers = @(Get-ChildItem -Path $dir -Filter '_active*.json' -File -ErrorAction SilentlyContinue)
-    if ($markers.Count -eq 0) { return 'idle' }
-    $busy = @(); $stale = 0; $unreadable = 0
-    foreach ($f in $markers) {
-        try {
-            $m = Get-Content $f.FullName -Raw | ConvertFrom-Json
-            if (Get-Process -Id $m.pid -ErrorAction SilentlyContinue) {
-                $busy += "$($m.job_id) (since $($m.started_at_utc)Z)"
-            } else { $stale++ }
-        } catch { $unreadable++ }
-    }
-    if ($busy.Count -gt 0) { return "BUSY: $($busy -join ', ')" }
-    if ($stale -gt 0) { return 'idle (stale marker — server crashed?)' }
-    return 'unknown'
+$atLineStart = $true   # is the cursor at the start of a line? (transcripts stop mid-line)
+$markerFiles = @()     # last good listing of the marker files
+$markerCache = @{}     # marker path -> last good parse
+$staleShown  = @{}     # job id -> $true once its stale marker was reported
+$shown       = @{}     # transcript path -> read position + UTF-8 decoder
+$others      = @{}     # job id -> running job plain mode knows about
+$buffer      = New-Object byte[] 65536
+$chars       = New-Object char[] ([Text.Encoding]::UTF8.GetMaxCharCount($buffer.Length))
+
+# ── Output ───────────────────────────────────────────────────────────────────
+
+function Write-Line([string]$text, [string]$color) {
+    if (-not $script:atLineStart) { Write-Host '' }
+    Write-Host $text -ForegroundColor $color
+    $script:atLineStart = $true
 }
 
-# Print a completion line for a finished job: local time, final state, iterations, elapsed,
-# and token usage when the result carries it (tokens_* fields, 1.0.548+; omitted on older
-# results or servers that report no usage; "new" omitted when the server gave no cache split).
-# The result file is written as the job ends; give it a few seconds to appear.
-function Write-JobFinished([string]$jobId) {
-    $stamp = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
-    $resultPath = Join-Path $dir "$jobId.result.json"
-    $r = $null
-    for ($i = 0; $i -lt 10 -and -not $r; $i++) {
-        if (Test-Path $resultPath) {
-            try { $r = Get-Content $resultPath -Raw | ConvertFrom-Json } catch { }
-        }
-        if (-not $r) { Start-Sleep -Milliseconds 500 }
-    }
-    if ($r) {
-        $color = if ($r.state -eq 'done') { 'Green' } else { 'Red' }
-        $mins  = [math]::Round([double]$r.elapsed_seconds / 60, 1)
-        $tok = ''
-        if ($null -ne $r.tokens_in_total -or $null -ne $r.tokens_out) {
-            $in  = if ($null -ne $r.tokens_in_total) { ([long]$r.tokens_in_total).ToString('N0') } else { '?' }
-            $new = if ($null -ne $r.tokens_in_new) { " ($(([long]$r.tokens_in_new).ToString('N0')) new$(if ($r.tokens_in_new_partial) { ', partial' }))" } else { '' }
-            $out = if ($null -ne $r.tokens_out) { ([long]$r.tokens_out).ToString('N0') } else { '?' }
-            $tok = ", tokens in $in$new / out $out"
-        }
-        Write-Host "── $stamp  $jobId COMPLETE — state: $($r.state), $($r.iterations) iterations, $mins min$tok ──" -ForegroundColor $color
-        if ($r.incomplete_reasons) {
-            Write-Host "   reasons: $(($r.incomplete_reasons | Select-Object -First 2) -join ' | ')" -ForegroundColor Red
-        }
-    } else {
-        Write-Host "── $stamp  $jobId COMPLETE (no result file found) ──" -ForegroundColor Yellow
-    }
+function Set-Title([string]$title) {
+    try { $Host.UI.RawUI.WindowTitle = $title } catch { }
 }
 
-while ($true) {
-    $current = Get-ChildItem $dir -Filter 'job-*.log' -ErrorAction SilentlyContinue |
-        Sort-Object LastWriteTime -Descending | Select-Object -First 1
-    if (-not $current) {
-        Start-Sleep -Seconds 1
-        continue
-    }
+# ── Files ────────────────────────────────────────────────────────────────────
 
-    Write-Host "`n── $($current.Name) [$(Get-ActiveState)] ──────────────────────" -ForegroundColor Cyan
-    $lastState = Get-ActiveState
-    $pos = 0
-    while ($true) {
+# Shares everything, delete included, so watching never blocks the server's own file work.
+function Open-Shared([string]$path) {
+    [IO.File]::Open($path, 'Open', 'Read', 'ReadWrite, Delete')
+}
+
+function Read-Json([string]$path) {
+    try {
+        $reader = New-Object IO.StreamReader((Open-Shared $path), [Text.Encoding]::UTF8)
+        try { $reader.ReadToEnd() | ConvertFrom-Json } finally { $reader.Dispose() }
+    } catch { }   # missing or mid-write: $null
+}
+
+function Read-Result([string]$id) { Read-Json (Join-Path $tasks "$id.result.json") }
+function Read-State([string]$id)  { Read-Json (Join-Path $tasks "$id.state.json") }
+
+function Find-Transcript([string]$id) {
+    Get-ChildItem -LiteralPath $tasks -Filter "$id-*.log" -File -ErrorAction SilentlyContinue |
+        Sort-Object LastWriteTime -Descending | Select-Object -First 1 -ExpandProperty FullName
+}
+
+# Prints what was added to a transcript since the last call. The decoder is kept with the
+# position, so a character split across two reads comes out whole.
+function Write-NewText([string]$path) {
+    if (-not $path) { return }
+    if (-not $shown[$path]) { $shown[$path] = @{ Pos = 0L; Decoder = [Text.Encoding]::UTF8.GetDecoder() } }
+    $s = $shown[$path]
+    try {
+        $fs = Open-Shared $path
         try {
-            $fs = [System.IO.File]::Open($current.FullName, 'Open', 'Read', 'ReadWrite')
-            try {
-                if ($fs.Length -lt $pos) { $pos = 0 }   # file truncated/rewritten — restart
-                if ($fs.Length -gt $pos) {
-                    $fs.Seek($pos, 'Begin') | Out-Null
-                    $reader = New-Object System.IO.StreamReader($fs)
-                    $chunk = $reader.ReadToEnd()
-                    $pos = $fs.Position
-                    if ($chunk) { Write-Host -NoNewline $chunk }
+            if ($fs.Length -lt $s.Pos) { $s.Pos = 0L; $s.Decoder.Reset() }   # rewritten: start over
+            [void]$fs.Seek($s.Pos, 'Begin')
+            while (($n = $fs.Read($buffer, 0, $buffer.Length)) -gt 0) {
+                $count = $s.Decoder.GetChars($buffer, 0, $n, $chars, 0)
+                $text = New-Object string ($chars, 0, $count)
+                if ($s.Pos -eq 0) { $text = $text.TrimStart([char]0xFEFF) }
+                $s.Pos += $n
+                if ($text) {
+                    Write-Host -NoNewline $text
+                    $script:atLineStart = $text.EndsWith("`n")
                 }
             }
-            finally { $fs.Dispose() }
-        }
-        catch { }   # transient share violations — retry next poll
+        } finally { $fs.Dispose() }
+    } catch { }   # not there yet, or a passing share violation: retried on the next poll
+}
 
-        Start-Sleep -Milliseconds 400
+# ── Jobs ─────────────────────────────────────────────────────────────────────
 
-        # Announce busy/idle transitions — "idle" is the safe-to-deploy signal.
-        $state = Get-ActiveState
-        if ($state -ne $lastState) {
-            Write-Host "`n── DM state: $state ──" -ForegroundColor $(if ($state -eq 'idle') { 'Green' } else { 'Yellow' })
-            # A job just finished: say so with a local timestamp and its final state.
-            if ($lastState -like 'BUSY: *' -and $state -notlike 'BUSY: *') {
-                Write-JobFinished (($lastState -replace '^BUSY: (\S+).*$', '$1'))
-            }
-            $lastState = $state
-        }
-
-        # A newer job log means a new task started — switch to it.
-        $newest = Get-ChildItem $dir -Filter 'job-*.log' -ErrorAction SilentlyContinue |
-            Sort-Object LastWriteTime -Descending | Select-Object -First 1
-        if ($newest -and $newest.FullName -ne $current.FullName) { break }
+# From a marker, state file or result file. Backend/slot are absent on older servers and
+# slot is null on the "default" backend; such a job simply has no Where.
+function ConvertTo-Job($m) {
+    $where = if ($m.backend -and $null -ne $m.slot) { "$($m.backend) slot $($m.slot)" } else { '' }
+    $repo  = if ($m.working_dir) { [IO.Path]::GetFileName($m.working_dir.TrimEnd('\', '/')) } else { '' }
+    [pscustomobject]@{
+        Id         = $m.job_id
+        Backend    = $m.backend
+        Slot       = $m.slot
+        Where      = $where
+        Repo       = $repo
+        Label      = @($where, $repo | Where-Object { $_ }) -join ', '
+        Started    = [string]$m.started_at_utc
+        Transcript = if ($m.transcript) { $m.transcript } else { Find-Transcript $m.job_id }
     }
 }
+
+# The pid must be alive and, when recorded, its start time must match (pid reuse) - the
+# same rule as JobProcess.IsAlive in the server.
+function Test-OwnerAlive($m) {
+    try { $p = [Diagnostics.Process]::GetProcessById([int]$m.pid) } catch { return $false }
+    try {
+        $recorded = [datetime]::Parse([string]$m.process_start_utc, [Globalization.CultureInfo]::InvariantCulture,
+            [Globalization.DateTimeStyles]'AssumeUniversal, AdjustToUniversal')
+        return [math]::Abs(($p.StartTime.ToUniversalTime() - $recorded).TotalSeconds) -le 2
+    } catch { return $true }   # no start time recorded or readable: the pid decides
+    finally { $p.Dispose() }
+}
+
+function Test-Wanted($j) {
+    if ($Job) { return $j.Id -eq $Job }
+    if ($Slot -ge 0) { return $j.Slot -eq $Slot -and $j.Backend -eq $Backend }
+    return $true
+}
+
+# Every running job, newest first. A dead owner's marker is reported once and is not running.
+function Get-LiveJobs {
+    try { $script:markerFiles = [IO.Directory]::GetFiles($tasks, '_active*.json') }
+    catch { }   # keep the last listing
+    $live = foreach ($file in $script:markerFiles) {
+        $m = Read-Json $file
+        if ($m.job_id) { $markerCache[$file] = $m } else { $m = $markerCache[$file] }
+        if (-not $m) { continue }
+        $j = ConvertTo-Job $m
+        if (Test-OwnerAlive $m) { $j }
+        elseif (-not $staleShown[$j.Id] -and (Test-Wanted $j)) {
+            $staleShown[$j.Id] = $true
+            Write-Line "── $($j.Id) stale marker (server crashed?) ──" Yellow
+        }
+    }
+    $live | Sort-Object Started -Descending
+}
+
+# -Job for a job with no live marker: is it still queued (or just changing state)?
+function Test-Pending([string]$id) {
+    $s = Read-State $id
+    $s -and $s.state -in 'queued', 'running' -and (Test-OwnerAlive $s) -and -not (Read-Result $id)
+}
+
+# -Job for a job that is over: whatever its files still say, or $null when there are none.
+function Get-PastJob([string]$id) {
+    $m = Read-State $id
+    if (-not $m) { $m = Read-Result $id }
+    if (-not $m -and (Find-Transcript $id)) { $m = [pscustomobject]@{ job_id = $id } }
+    if ($m) { ConvertTo-Job $m }
+}
+
+# Final state, iterations, elapsed and token usage (tokens_* only when the server reported
+# them). The result file follows the marker's deletion, so give it a few seconds.
+function Write-Completion([string]$id) {
+    $r = $null
+    $tries = if ($staleShown[$id]) { 1 } else { 10 }
+    for ($i = 0; $i -lt $tries -and -not $r; $i++) {
+        if ($i) { Start-Sleep -Milliseconds 500 }
+        $r = Read-Result $id
+    }
+    $stamp = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
+    if (-not $r) {
+        $s = (Read-State $id).state
+        $state = if ($s -and $s -notin 'queued', 'running') { "state: $s, " } else { '' }
+        $word = if ($staleShown[$id]) { 'ENDED' } else { 'COMPLETE' }
+        Write-Line "── $stamp  $id $word (${state}no result file found) ──" Yellow
+        return
+    }
+    $color = if ($r.state -eq 'done') { 'Green' } else { 'Red' }
+    $mins  = [math]::Round([double]$r.elapsed_seconds / 60, 1)
+    $tok = ''
+    if ($null -ne $r.tokens_in_total -or $null -ne $r.tokens_out) {
+        $in  = if ($null -ne $r.tokens_in_total) { ([long]$r.tokens_in_total).ToString('N0') } else { '?' }
+        $new = if ($null -ne $r.tokens_in_new) { " ($(([long]$r.tokens_in_new).ToString('N0')) new$(if ($r.tokens_in_new_partial) { ', partial' }))" } else { '' }
+        $out = if ($null -ne $r.tokens_out) { ([long]$r.tokens_out).ToString('N0') } else { '?' }
+        $tok = ", tokens in $in$new / out $out"
+    }
+    Write-Line "── $stamp  $id COMPLETE — state: $($r.state), $($r.iterations) iterations, $mins min$tok ──" $color
+    if ($r.incomplete_reasons) {
+        Write-Line "   reasons: $(($r.incomplete_reasons | Select-Object -First 2) -join ' | ')" Red
+    }
+}
+
+# Plain mode: one line when a job other than the followed one starts or finishes.
+function Show-OtherJobs($live, [string]$followId, [string]$verb) {
+    foreach ($j in $live) {
+        if ($others[$j.Id]) { continue }
+        $others[$j.Id] = @{ Label = $j.Label; Deadline = $null }
+        if ($j.Id -ne $followId) { Write-Line "── $($j.Id) $verb ($($j.Label)) ──" DarkCyan }
+    }
+    foreach ($id in @($others.Keys)) {
+        if ($live.Id -contains $id) { continue }
+        # The followed job gets a COMPLETE line; a crashed one already got its stale line.
+        if ($id -eq $followId -or $staleShown[$id]) { $others.Remove($id); continue }
+        $o = $others[$id]
+        if (-not $o.Deadline) { $o.Deadline = (Get-Date).AddSeconds(5) }
+        $r = Read-Result $id
+        if ($r -or (Get-Date) -gt $o.Deadline) {
+            $state = if ($r) { $r.state } else { 'no result file' }
+            Write-Line "── $id finished: $state ($($o.Label)) ──" $(if ($state -eq 'done') { 'DarkGreen' } else { 'Red' })
+            $others.Remove($id)
+        }
+    }
+}
+
+# ── Backends and the grid ────────────────────────────────────────────────────
+
+# A usable backend from devmind.json (it needs an endpoint; slots clamp to 1-16, as in the
+# server), or $null.
+function Get-Backend($cfg, [string]$name) {
+    foreach ($p in $cfg.backends.PSObject.Properties) {
+        if ($p.Name.Trim() -ne $name -or -not "$($p.Value.endpoint)".Trim()) { continue }
+        $n = $p.Value.slots -as [int]
+        return [pscustomobject]@{ Name = $p.Name.Trim(); Slots = [math]::Min(16, [math]::Max(1, $n)) }
+    }
+}
+
+# wt takes an unescaped ';' as "next command", even inside quotes.
+function Format-WtValue([string]$value) { '"' + $value.TrimEnd('\').Replace(';', '\;') + '"' }
+
+# The wt.exe argument string: two rows, slots left to right then down (4 slots: 0 1 / 2 3);
+# 2 slots sit side by side and an odd count leaves the last column undivided.
+# -V puts the new pane on the right, -H below, and the new pane gets the focus. Columns are
+# made first, left to right; then each is divided from the right, so "move-focus left"
+# always meets a column that is still whole.
+function Get-WtArguments([string]$name, [int]$count, [string]$scriptPath, [string]$extra) {
+    $pane = {
+        param($i)
+        "--title $(Format-WtValue "$name slot $i") powershell.exe -NoProfile -ExecutionPolicy Bypass " +
+        "-File $(Format-WtValue $scriptPath) -Slot $i -Backend $(Format-WtValue $name)$extra"
+    }
+    $cols = if ($count -le 2) { $count } else { [int][math]::Ceiling($count / 2) }
+    $cmds = @("-w new new-tab $(& $pane 0)")
+    for ($c = 1; $c -lt $cols; $c++) {
+        $size = (($cols - $c) / ($cols - $c + 1)).ToString('0.###', [Globalization.CultureInfo]::InvariantCulture)
+        $cmds += "split-pane -V -s $size $(& $pane $c)"
+    }
+    for ($c = $cols - 1; $c -ge 0; $c--) {
+        if ($cols + $c -lt $count) { $cmds += "split-pane -H -s 0.5 $(& $pane ($cols + $c))" }
+        if ($c -gt 0 -and $count -gt 2) { $cmds += 'move-focus left' }
+    }
+    $cmds -join ' ; '
+}
+
+# Opens the grid; returns why it could not, or nothing when it did.
+function Start-Grid($target) {
+    if (-not $target) { return "no usable backend '$Backend' in $config" }
+    if ($target.Slots -eq 1) { return "$($target.Name) has 1 slot" }
+    $wt = Get-Command wt.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $wt) { return 'Windows Terminal (wt.exe) not found' }
+    if ($target.Slots -gt 8) { Write-Line "$($target.Name) has $($target.Slots) slots; showing 0 to 7." Yellow }
+    $extra = ''
+    if ($TasksDir)   { $extra += " -TasksDir $(Format-WtValue (Convert-Path -LiteralPath $TasksDir))" }
+    if ($ConfigPath) { $extra += " -ConfigPath $(Format-WtValue (Convert-Path -LiteralPath $ConfigPath))" }
+    $wtArgs = Get-WtArguments $target.Name ([math]::Min(8, $target.Slots)) $PSCommandPath $extra
+    try { Start-Process -FilePath $wt.Source -ArgumentList $wtArgs -ErrorAction Stop }
+    catch { return "Windows Terminal did not start: $($_.Exception.Message)" }
+}
+
+# ── Main ─────────────────────────────────────────────────────────────────────
+
+$jobGiven  = $PSBoundParameters.ContainsKey('Job')
+$slotGiven = $PSBoundParameters.ContainsKey('Slot')
+$problem =
+    if ([int]$jobGiven + [int]$slotGiven + [int][bool]$Grid -gt 1) { 'use only one of -Job, -Slot and -Grid' }
+    elseif ($Backend -and -not $slotGiven -and -not $Grid) { '-Backend needs -Slot or -Grid' }
+    elseif ($slotGiven -and $Slot -lt 0) { '-Slot counts from 0' }
+    elseif ($jobGiven -and $Job -notmatch '^[\w-]+$') { "'$Job' is not a job id" }
+if ($problem) { Write-Line "dm-watch: $problem" Red; exit 1 }
+
+if ($slotGiven -or $Grid) {
+    $cfg = Read-Json $config
+    if (-not $Backend) { $Backend = "$($cfg.defaultBackend)".Trim() }
+    $target = Get-Backend $cfg $Backend
+}
+if ($Grid) {
+    $why = Start-Grid $target
+    if (-not $why) { exit 0 }
+    Write-Line "No grid: $why. Following in this window." Yellow
+}
+if ($slotGiven) {
+    if (-not $Backend) { Write-Line "dm-watch: no defaultBackend in $config; add -Backend" Red; exit 1 }
+    if (-not $target) { Write-Line "$Backend is not a usable backend in $config; watching anyway." Yellow }
+    elseif ($Slot -ge $target.Slots) { Write-Line "$($target.Name) has slots 0 to $($target.Slots - 1); watching $Slot anyway." Yellow }
+    if ($target) { $Backend = $target.Name }
+}
+
+$plain = -not $jobGiven -and -not $slotGiven
+$name  = if ($jobGiven) { $Job } elseif ($slotGiven) { "$Backend slot $Slot" } else { 'dm-watch' }
+$waitText = if ($jobGiven) { "${Job}: queued, waiting" }
+            elseif ($slotGiven) { "${name}: idle, waiting" }
+            else { 'idle, waiting for the next job' }
+
+Write-Line 'dm-watch — Ctrl+C to stop (jobs keep running)' DarkGray
+$oldTitle = try { $Host.UI.RawUI.WindowTitle } catch { }
+$follow = $null
+$idle = $false
+$verb = 'running'
+try {
+    while ($true) {
+        $live = @(Get-LiveJobs)
+        if (-not $follow) {
+            $follow = $live | Where-Object { Test-Wanted $_ } | Select-Object -First 1
+            if (-not $follow -and $jobGiven -and -not (Test-Pending $Job)) {
+                $follow = Get-PastJob $Job
+                if (-not $follow) { Write-Line "dm-watch: unknown job $Job (nothing in $tasks)" Red; exit 1 }
+            }
+            if ($follow) {
+                $idle = $false
+                Write-Line "── $(@($follow.Id, $follow.Where, $follow.Repo | Where-Object { $_ }) -join ' · ') ──" Cyan
+                Set-Title "$(if ($follow.Where) { $follow.Where } else { 'dm-watch' }): $($follow.Id) $($follow.Repo)".TrimEnd()
+            }
+        }
+        if ($plain) { Show-OtherJobs $live $follow.Id $verb; $verb = 'started' }
+        if ($follow) {
+            Write-NewText $follow.Transcript
+            # $live is older than that read, so a job missing from it has been shown to its end.
+            if ($live.Id -notcontains $follow.Id) {
+                Write-Completion $follow.Id
+                if ($jobGiven) { exit 0 }
+                $follow = $null
+                continue
+            }
+        }
+        elseif (-not $idle -and $others.Count -eq 0) {
+            $idle = $true
+            Write-Line "── $waitText ──" Green
+            Set-Title "${name}: $(if ($jobGiven) { 'queued' } else { 'idle' })"
+        }
+        Start-Sleep -Milliseconds 400
+    }
+}
+finally { if ($oldTitle) { Set-Title $oldTitle } }

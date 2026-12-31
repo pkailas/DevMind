@@ -129,6 +129,14 @@ the job pattern in `AgentTaskTools` / `AgentJobManager`:
   `stopped_incomplete` / `server_restart` result sidecar if it has none, so it is
   reported as having died with its server instead of showing as running forever.
   A legacy `_active.json` from an older server is read, never written.
+- `dist\dm-watch` shows transcripts live, using these markers:
+  - `dm-watch`: follows one running job to its end, then the next; other jobs
+    starting or finishing show as one-line notices.
+  - `dm-watch -Job job-141`: that job only, then exits.
+  - `dm-watch -Slot 2 [-Backend 007]`: the jobs on one backend slot. Slots count
+    from 0, as in the marker; `-Backend` defaults to `defaultBackend`.
+  - `dm-watch -Grid [-Backend 007]`: one Windows Terminal window with a pane per
+    slot (at most 8).
 - Display state maps to caller trust: `done` only when the work is actually
   trustworthy — a depth-capped run or failed build verification surfaces as
   `stopped_incomplete`.
