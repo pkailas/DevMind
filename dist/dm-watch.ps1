@@ -239,28 +239,27 @@ function Get-Backend($cfg, [string]$name) {
 # wt takes an unescaped ';' as "next command", even inside quotes.
 function Format-WtValue([string]$value) { '"' + $value.TrimEnd('\').Replace(';', '\;') + '"' }
 
-# The wt.exe argument string: two rows, slots left to right then down (4 slots: 0 1 / 2 3);
-# 2 slots sit side by side and an odd count leaves the last column undivided.
-# -V puts the new pane on the right, -H below, and the new pane gets the focus. Columns are
-# made first, left to right; then each is divided from the right, so "move-focus left"
-# always meets a column that is still whole.
-function Get-WtArguments([string]$name, [int]$count, [string]$scriptPath, [string]$extra) {
+# The wt.exe calls that build the grid: two rows, slots left to right then down (4 slots:
+# 0 1 / 2 3); 2 slots sit side by side and an odd count leaves the last column undivided.
+# -V puts the new pane on the right, -H below. Columns are made first, left to right, so the
+# pane id of each is its slot number; then each column is divided. Every split names the pane
+# it divides and is a call of its own: a new pane takes the focus a moment late, and in one
+# long command that moved the next split to the wrong column.
+function Get-WtCalls([string]$name, [int]$count, [string]$scriptPath, [string]$extra, [string]$window) {
     $pane = {
         param($i)
         "--title $(Format-WtValue "$name slot $i") powershell.exe -NoProfile -ExecutionPolicy Bypass " +
         "-File $(Format-WtValue $scriptPath) -Slot $i -Backend $(Format-WtValue $name)$extra"
     }
     $cols = if ($count -le 2) { $count } else { [int][math]::Ceiling($count / 2) }
-    $cmds = @("-w new new-tab $(& $pane 0)")
+    "-w $window new-tab $(& $pane 0)"
     for ($c = 1; $c -lt $cols; $c++) {
         $size = (($cols - $c) / ($cols - $c + 1)).ToString('0.###', [Globalization.CultureInfo]::InvariantCulture)
-        $cmds += "split-pane -V -s $size $(& $pane $c)"
+        "-w $window focus-pane -t $($c - 1) ; split-pane -V -s $size $(& $pane $c)"
     }
-    for ($c = $cols - 1; $c -ge 0; $c--) {
-        if ($cols + $c -lt $count) { $cmds += "split-pane -H -s 0.5 $(& $pane ($cols + $c))" }
-        if ($c -gt 0 -and $count -gt 2) { $cmds += 'move-focus left' }
+    for ($c = 0; $cols + $c -lt $count; $c++) {
+        "-w $window focus-pane -t $c ; split-pane -H -s 0.5 $(& $pane ($cols + $c))"
     }
-    $cmds -join ' ; '
 }
 
 # Opens the grid; returns why it could not, or nothing when it did.
@@ -273,8 +272,13 @@ function Start-Grid($target) {
     $extra = ''
     if ($TasksDir)   { $extra += " -TasksDir $(Format-WtValue (Convert-Path -LiteralPath $TasksDir))" }
     if ($ConfigPath) { $extra += " -ConfigPath $(Format-WtValue (Convert-Path -LiteralPath $ConfigPath))" }
-    $wtArgs = Get-WtArguments $target.Name ([math]::Min(8, $target.Slots)) $PSCommandPath $extra
-    try { Start-Process -FilePath $wt.Source -ArgumentList $wtArgs -ErrorAction Stop }
+    $window = "dm-watch-$([guid]::NewGuid().ToString('N').Substring(0, 8))"
+    try {
+        foreach ($call in Get-WtCalls $target.Name ([math]::Min(8, $target.Slots)) $PSCommandPath $extra $window) {
+            Start-Process -FilePath $wt.Source -ArgumentList $call -ErrorAction Stop
+            Start-Sleep -Milliseconds 1000
+        }
+    }
     catch { return "Windows Terminal did not start: $($_.Exception.Message)" }
 }
 
