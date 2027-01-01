@@ -85,7 +85,7 @@ Configuration (persisted):
 |---|---|
 | `/dir [path\|-b]` | Show or change working directory (`-b` opens a folder picker) |
 | `/rules [text\|clear]` | Show, set, or clear behavioral rules injected into the system prompt |
-| `/depth-cap [N]` | Show or set the agentic depth cap (1–200) |
+| `/depth-cap [N]` | Show or set the agentic depth cap (1–300) |
 | `/context-limit [1-99\|off]` | Show or set the context-window pause threshold |
 | `/training-log [on\|off\|folder <path>]` | Show or toggle training-turn capture, or retarget its folder |
 | `/system_prompt` | Display the assembled system prompt |

@@ -72,7 +72,7 @@ namespace DevMind.McpServer
         // the SAME engine option: a lower ceiling here silently gave a delegated job a smaller
         // budget than the operator could set interactively.
         internal const int MaxDepthFloor   = 1;
-        internal const int MaxDepthCeiling = 200;
+        internal const int MaxDepthCeiling = 300;
         internal const int MaxDepthDefault = 40;
 
         /// <summary>Resolved backend for one job start: name, endpoint, apiKey.</summary>
@@ -260,7 +260,7 @@ namespace DevMind.McpServer
         public async Task<string> TaskStart(
             [Description("The task brief: goal, relevant files, constraints, and how to verify success.")] string prompt,
             [Description("Absolute path of the directory the agent operates in (its sandbox).")] string working_dir,
-            [Description("Max agentic iterations before the agent must stop (default 40, range 1-200). Out-of-range values are clamped into the range and the clamp is reported back as max_depth_notice.")] int? max_depth = null,
+            [Description("Max agentic iterations before the agent must stop (default 40, range 1-300). Out-of-range values are clamped into the range and the clamp is reported back as max_depth_notice.")] int? max_depth = null,
             [Description(TimeoutMinutesDescription)] int? timeout_minutes = null,
             [Description("Allow the agent to run git commit (default false — the caller owns version control).")] bool? allow_commit = null,
             [Description("After the agent finishes, the job runner builds the working_dir itself and attaches build_verification to the result (default true).")] bool? verify_build = null,
@@ -272,7 +272,7 @@ namespace DevMind.McpServer
             [Description("Restrict the agent to no execution (default false): it may still build (dotnet build / run_build) for compile verification, but running executables, `dotnet run`/`dotnet exec`, the test suite (run_tests / dotnet test), and debug launch/attach are blocked at the harness. This is NOT a sandbox — it blocks a named set of execution invocations, not every conceivable way to start a process; use it to stop an agent from launching (or re-launching) something that hangs or spawns runaway children, not as a security boundary. Continuations inherit this setting.")] bool? no_execute = null,
             [Description("External MCP servers to give this agent, by their names under \"mcpServers\" in %APPDATA%\\devmind\\devmind.json (e.g. [\"comfy\"]). Omit for none — the default, with no change in behaviour. An unknown name rejects the start with the list of configured names. Each server is started before the agent's first request (60 s limit per server); one that fails to start does not fail the job — the agent runs without it, and devmind_task_result's \"mcp\" section reports requested / started / failed (with reason) / calls. The server's tools appear as mcp__<server>__<tool>, subject to its \"tools\" allowlist; its \"autoStart\" setting is ignored here. Servers stop when the job ends. Continuations inherit this list and start the servers again.")] string[]? mcp_servers = null,
             [Description("Let the harness turn thinking on by itself when the same test(s) fail three runs in a row (default true). It sends no explicit effort, so the model runs at its own default, and goes off again when the tests pass or after 15 iterations; each switch is journaled as kind \"harness_note\", and devmind_task_result reports auto_think_escalations and auto_think_iterations. Has no effect when `think` is on. false = never. Continuations inherit this setting.")] bool? auto_think = null,
-            [Description("When the job reaches max_depth while still converging (a failure resolved, or a green build/test after a change, at least 3 changes in the last 30 iterations, no repeating failure, context below the guard limit), raise its cap in place instead of stopping: same conversation, no context reset, no finish-up directive at the old cap (default true). Each extension adds max_depth/2 (at least 10) and may take the cap past 200. devmind_task_status shows effective_max_depth and depth_extensions_used; devmind_task_result lists depth_extensions. A caller override steer resets the convergence window (progress before the redirect no longer counts) but leaves extension on. false = a fixed cap. Continuations inherit this setting.")] bool? auto_extend = null,
+            [Description("When the job reaches max_depth while still converging (a failure resolved, or a green build/test after a change, at least 3 changes in the last 30 iterations, no repeating failure, context below the guard limit), raise its cap in place instead of stopping: same conversation, no context reset, no finish-up directive at the old cap (default true). Each extension adds max_depth/2 (at least 10) and may take the cap past 300. devmind_task_status shows effective_max_depth and depth_extensions_used; devmind_task_result lists depth_extensions. A caller override steer resets the convergence window (progress before the redirect no longer counts) but leaves extension on. false = a fixed cap. Continuations inherit this setting.")] bool? auto_extend = null,
             [Description("Most auto-extensions per job turn (default 2, range 0-10). Continuations inherit this setting.")] int? max_extensions = null,
             [Description(CarryCutoffReasoningDescription)] bool? carry_cutoff_reasoning = null,
             [Description("Named model backend from devmind.json \"backends\" (case-insensitive, e.g. \"007\" or \"strata\"). Omit to use \"defaultBackend\" when backends are configured; with no \"backends\" block the job uses the implicit \"default\" backend (DEVMIND_ENDPOINT). An unknown name refuses the start, listing the configured names; with no backends configured, any backend argument refuses. The chosen backend's model id drives the reasoning-profile resolution and its endpoint/apiKey drive the job's requests. The resolved backend and endpoint are echoed in this response and in devmind_task_status / devmind_task_result / devmind_task_list. Continuations inherit the parent job's backend (no override).")] string? backend = null,
@@ -426,7 +426,7 @@ namespace DevMind.McpServer
         public async Task<string> TaskContinue(
             [Description("The job_id of the finished task to resume (the newest in its chain).")] string job_id,
             [Description("Instruction for the resumed agent. Default: 'Continue the task from where you left off.'")] string? prompt = null,
-            [Description("Max agentic iterations for this continuation (default 40, range 1-200). Out-of-range values are clamped into the range and the clamp is reported back as max_depth_notice.")] int? max_depth = null,
+            [Description("Max agentic iterations for this continuation (default 40, range 1-300). Out-of-range values are clamped into the range and the clamp is reported back as max_depth_notice.")] int? max_depth = null,
             [Description(TimeoutMinutesDescription)] int? timeout_minutes = null,
             [Description("Run build verification after this turn (default true). Note: post-turn build verification by the job runner is independent of no_execute and unaffected by it.")] bool? verify_build = null,
             [Description("After a successful build verification, also run `dotnet test` and attach test_verification (default false). Reports the after-run's success, exit code and harness-measured total; baseline_total and delta exist ONLY when test_baseline is \"before-run\" — with \"off\" there is no before-count and both are null by definition.")]
@@ -525,7 +525,8 @@ namespace DevMind.McpServer
             "the iteration cap mid-task, thrashed on a repeating failure, ended on a narration-only reply " +
             "without calling task_done — ended_without_task_done, build/test verification " +
             "failed, or the harness's full rebuild reported warnings — build_warnings, with the count " +
-            "and the first few warning lines) — check incomplete_reasons and usually devmind_task_continue it. self_report_note " +
+            "and the first few warning lines, or three replies in a row were cut off for exceeding " +
+            "the per-reply token limit — runaway_reply) — check incomplete_reasons and usually devmind_task_continue it. self_report_note " +
             "(null unless set) quotes the agent's INCOMPLETE: line when it did not stop the job because " +
             "the harness's own test run (verify_tests) passed — read it. " +
             "needs_input means " +
@@ -723,7 +724,12 @@ namespace DevMind.McpServer
              "think_budget_cutoffs counts this turn's responses whose reasoning the backend's thinking budget " +
              "cut off; reasoning_carry_notes counts the harness notes (journal kind harness_note) that carried " +
              "such a thought into the next request, and reasoning_carry_escalations the ones sent on a third or " +
-             "later consecutive cut-off. All 0 when thinking was off.")]
+             "later consecutive cut-off. All 0 when thinking was off. " +
+             "reply_length_cutoffs counts this turn's replies cut off because one reply " +
+             "generated more than devmind.json maxReplyTokens tokens (default 30000; 0 or less = " +
+             "no limit) — reasoning, content and tool-call arguments all count. A cut reply is " +
+             "thrown away entirely; three in a row stop the turn as stopped_incomplete with " +
+             "incomplete reason runaway_reply.")]
         public Task<string> TaskResult(
             [Description("The job_id returned by devmind_task_start.")] string job_id,
             CancellationToken cancellationToken = default)
@@ -778,6 +784,8 @@ namespace DevMind.McpServer
                 think_budget_cutoffs = r?.ThinkBudgetCutoffs ?? 0,
                 reasoning_carry_notes = r?.ReasoningCarryNotes ?? 0,
                 reasoning_carry_escalations = r?.ReasoningCarryEscalations ?? 0,
+                // H-85: replies cut off by the maxReplyTokens length limit.
+                reply_length_cutoffs = r?.ReplyLengthCutoffs ?? 0,
                 error = job.Error,
                 transcript_path = r?.TranscriptPath,
                 parent_job_id = job.ParentJobId,
@@ -843,7 +851,8 @@ namespace DevMind.McpServer
             "its prompt at the next iteration boundary and acts on it without waiting for the job to " +
             "finish — use it to redirect an in-flight task. mode: \"suggest\" (default) reads as an " +
             "addition that does not interrupt the current approach; \"override\" reads as a " +
-            "stop-and-change-course instruction. An override is refused on the task's last iteration " +
+            "stop-and-change-course instruction that also cuts off a model reply in progress " +
+            "(the reply is discarded; the turn goes on). An override is refused on the task's last iteration " +
             "(no iterations left to act on it); the refusal is recorded in the action journal. For a " +
             "FINISHED or needs_input job use devmind_task_continue (it resumes the conversation); " +
             "steer only reaches a job that is still running. Returns whether this steer superseded an " +
@@ -916,7 +925,9 @@ namespace DevMind.McpServer
                 superseded_mode = steerResult.SupersededMode?.ToString().ToLowerInvariant(),
                 note = steerResult.Superseded
                     ? "Replaced an earlier, still-un-consumed steer (the earlier one was not yet folded in; its disposition is recorded in the action journal)."
-                    : "Queued; it will be folded into the task at the next iteration boundary. Its disposition (steer / steer_rejected / steer_unconsumed) is recorded in the action journal — check devmind_task_result if the job ends before the next boundary.",
+                    : steerMode.Value == SteerMode.Override
+                        ? "Queued; it will be folded into the task at the next iteration boundary, and if a model reply is in progress it is cut off now (the reply is discarded; the turn goes on). Its disposition (steer / steer_rejected / steer_unconsumed) is recorded in the action journal — check devmind_task_result if the job ends before the next boundary."
+                        : "Queued; it will be folded into the task at the next iteration boundary. Its disposition (steer / steer_rejected / steer_unconsumed) is recorded in the action journal — check devmind_task_result if the job ends before the next boundary.",
             }, JsonOpts));
         }
 

@@ -179,6 +179,7 @@ namespace DevMind.McpServer
             State == AgentJobState.Done
             && ((Result?.HitDepthCap ?? false)
                 || (Result?.NeedsInput ?? false)
+                || (Result?.RunawayReplyStopped ?? false)
                 || (Result?.ThrashStopped ?? false)
                 || Build is { Succeeded: false }
                 || Tests is { Succeeded: false }
@@ -292,6 +293,7 @@ namespace DevMind.McpServer
             var reasons = new List<string>(3);
             if (Result?.NeedsInput ?? false) reasons.Add("needs_input");
             if (Result?.ThrashStopped ?? false) reasons.Add("thrashing");
+            if (Result?.RunawayReplyStopped ?? false) reasons.Add(ReplyLengthGuard.EndReason);
             if (Result?.HitDepthCap ?? false) reasons.Add("hit_depth_cap");
             if (Build is { Succeeded: false } failed)
             {
@@ -1223,6 +1225,8 @@ namespace DevMind.McpServer
                             // H-71: carry a thinking-budget cut-off into the next request.
                             CarryCutoffReasoning = job.CarryCutoffReasoning,
                             ReasoningCutoffMarkers = LoadReasoningCutoffMarkers(),
+                            // H-85: per-reply length limit (devmind.json "maxReplyTokens").
+                            MaxReplyTokens = LoadMaxReplyTokens(),
                             // Depth-cap auto-extension for a job still converging at the cap.
                             AutoExtendDepth = job.AutoExtend,
                             MaxDepthExtensions = job.MaxExtensions,
@@ -1700,6 +1704,14 @@ namespace DevMind.McpServer
             catch { return null; }
         }
 
+        /// <summary>H-85: devmind.json "maxReplyTokens" (0 or less = no limit). A config
+        /// that cannot be read falls back to the default rather than failing the job.</summary>
+        private static int LoadMaxReplyTokens()
+        {
+            try { return TuiConfig.Load().MaxReplyTokens; }
+            catch { return ReplyLengthGuard.DefaultMaxReplyTokens; }
+        }
+
         /// <summary>
         /// Persists a finished job's outcome next to its transcript
         /// ({TranscriptDir}\{id}.result.json) so devmind_task_result can serve REAL
@@ -1744,6 +1756,8 @@ namespace DevMind.McpServer
                     think_budget_cutoffs = r?.ThinkBudgetCutoffs ?? 0,
                     reasoning_carry_notes = r?.ReasoningCarryNotes ?? 0,
                     reasoning_carry_escalations = r?.ReasoningCarryEscalations ?? 0,
+                    // H-85: replies cut off by the maxReplyTokens limit.
+                    reply_length_cutoffs = r?.ReplyLengthCutoffs ?? 0,
                     error = job.Error,
                     backend = job.Backend,
                     slot = job.SlotIndex,

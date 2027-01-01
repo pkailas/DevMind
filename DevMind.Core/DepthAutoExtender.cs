@@ -18,7 +18,7 @@
 //      issued for the current signature
 //   e. context usage below the context-guard limit, when one is configured and known
 // Extension size is the turn's ORIGINAL cap / 2, at least MinExtension. The devmind_task
-// 200 clamp applies to the requested max_depth only, so extensions may go past it.
+// 300 clamp applies to the requested max_depth only, so extensions may go past it.
 //
 // v1.1: a caller override steer no longer disarms extension. HeadlessSession resets the
 // tracker's window instead: evidence from before the redirect does not count, and the job

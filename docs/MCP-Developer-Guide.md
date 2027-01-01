@@ -71,7 +71,7 @@ the job pattern in `AgentTaskTools` / `AgentJobManager`:
 
 - `devmind_task_start` validates the prompt and absolute `working_dir`,
   **health-probes the model server** (fail fast beats a queued job dying
-  minutes later), clamps `max_depth` (default 40, 1–200) and `timeout_minutes`
+  minutes later), clamps `max_depth` (default 40, 1–300) and `timeout_minutes`
   (default 10, 1–240; a STALL window since H-37 — the job runner's watchdog cancels the
   agent turn only after that long with no progress, never on wall-clock time), and enqueues. Returns `job_id` + queue position.
 - Jobs execute **one at a time per backend slot** — single GPU; a queue beats

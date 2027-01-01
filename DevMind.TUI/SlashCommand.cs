@@ -479,7 +479,7 @@ namespace DevMind
                 ThinkHandler);
 
             RegisterCommand("/depth-cap",
-                "Show or set agentic depth cap (1-200)",
+                "Show or set agentic depth cap (1-300)",
                 "/depth-cap [N]",
                 DepthCapHandler);
 
@@ -1335,7 +1335,7 @@ namespace DevMind
         // -- /depth-cap [N] ------------------------------------------------
 
         const int DepthCapMin = 1;
-        const int DepthCapMax = 200;
+        const int DepthCapMax = 300;
        static Task<CommandResult> DepthCapHandler(string[] args, CommandContext ctx)
         {
             if (args.Length == 0)

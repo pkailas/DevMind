@@ -70,6 +70,12 @@ namespace DevMind
         /// </summary>
         public IReadOnlyList<string> ReasoningCutoffMarkers { get; set; }
         /// <summary>
+        /// H-85: cut a single model reply off once it has generated more than this many
+        /// tokens (devmind.json "maxReplyTokens"). 0 or less = no limit.
+        /// Default <see cref="ReplyLengthGuard.DefaultMaxReplyTokens"/>.
+        /// </summary>
+        public int    MaxReplyTokens           { get; set; } = ReplyLengthGuard.DefaultMaxReplyTokens;
+        /// <summary>
         /// Whether the JOB HARNESS runs the test suite over the solution after the agent
         /// stops (MCP verify_tests). Decides which test-verification regime is written
         /// into the headless addendum: harness-on tells the agent NOT to run the full
@@ -177,6 +183,12 @@ namespace DevMind
         public int ReasoningCarryNotes { get; set; }
         /// <summary>H-71: of those notes, the ones escalated (third consecutive cut-off or later).</summary>
         public int ReasoningCarryEscalations { get; set; }
+
+        /// <summary>H-85: replies this turn cut off by the maxReplyTokens limit.</summary>
+        public int ReplyLengthCutoffs { get; set; }
+        /// <summary>H-85: true when three consecutive replies were cut off by the limit
+        /// and the turn stopped as incomplete (reason "runaway_reply").</summary>
+        public bool RunawayReplyStopped { get; set; }
     }
 
     /// <summary>
@@ -207,6 +219,17 @@ namespace DevMind
         // (patch preview 'q', etc.) must always target the ACTIVE turn.
         private CancellationTokenSource _currentTurnCts;
         private bool _disposed;
+
+        // H-85: the in-flight reply's watch, published only AFTER the steer drain and
+        // only while a SendMessageAsync await is outstanding (cleared in its finally),
+        // so a steer arriving between iterations — or one the drain just folded into
+        // this request — finds null and cancels nothing: never a disposed token source,
+        // never the reply that already carries its own steer.
+        private ReplyWatch _currentReplyWatch;
+
+        /// <summary>H-85: seconds of transcript silence before a heartbeat line (reasoning
+        /// or tool-call streaming). Injectable for tests; production default 30.</summary>
+        internal int ReplyHeartbeatSeconds { get; set; } = 30;
 
         /// <summary>UTC time the last turn finished — idle-expiry input for session owners.</summary>
         public DateTime LastActivityUtc { get; private set; } = DateTime.UtcNow;
@@ -387,10 +410,6 @@ namespace DevMind
             _turnProgress = progress;
             _host.Liveness = liveness;
             _driver.Liveness = liveness;
-            // Every streamed chunk — text, think or tool-call arguments — proves generation is
-            // alive; the client's own [CONTEXT] status lines (also sent via onToken) do not.
-            _llmClient.StreamDataReceived = liveness == null ? null : () => liveness.Tick("model output streaming");
-
             using var runCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             _currentTurnCts = runCts;
 
@@ -413,6 +432,7 @@ namespace DevMind
             _autoThink = new AutoThinkEscalation(_jobThinks, _options.AutoThink);
             _cutoffCarry = new ReasoningCutoffCarry(
                 ReasoningCutoff.ResolveMarkers(_options.ReasoningCutoffMarkers), _options.CarryCutoffReasoning);
+            var replyGuard = new ReplyLengthGuard(_options.MaxReplyTokens);
             // A note built on the previous turn's last iteration was never sent; it stays there.
             _llmClient.SetNextRequestNote(null);
 
@@ -472,7 +492,9 @@ namespace DevMind
                 ?? Environment.GetEnvironmentVariable("DEVMIND_TASK_SHOW_THINKING") is string showThinkingRaw
                     && (showThinkingRaw == "1"
                         || string.Equals(showThinkingRaw, "true", StringComparison.OrdinalIgnoreCase));
-            const int HeartbeatSeconds = 30;
+            // Heartbeat interval for visible-silence lines (reasoning in onToken, tool-call
+            // streaming in StreamDataReceived). Injectable so a test does not wait 30 s.
+            int heartbeatSeconds = ReplyHeartbeatSeconds;
 
             try
             {
@@ -506,73 +528,185 @@ namespace DevMind
                     var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
                     var responseBuffer = new StringBuilder();
 
-                    // LlmClient swallows OperationCanceledException without calling
-                    // onComplete or onError — without this registration the await below
-                    // would hang forever after cancellation.
-                    using var cancelReg = runCts.Token.Register(() => tcs.TrySetCanceled(runCts.Token));
-
+                    // H-85: this reply has its own token source, linked to the turn's.
+                    // Cancelling it (length limit, or an override steer) ends only this
+                    // reply; the turn and job go on. A job cancel still wins: it cancels
+                    // runCts, which cancels this source too, and the catch below checks
+                    // runCts first. The watch records which cause cancelled first.
+                    using var replyCts = CancellationTokenSource.CreateLinkedTokenSource(runCts.Token);
+                    var replyWatch = new ReplyWatch(replyCts);
+                    // The watch is published below, only after the steer drain. No token
+                    // registrations: the send is awaited inside the try below, and after it
+                    // returns the tcs is cancelled directly (see there).
                     long thinkChars = 0;
+                    // H-85: whether any streamed chunk arrived for THIS reply. The
+                    // client resets LiveGeneratedTokens only once response headers land,
+                    // so a reply cancelled before that still holds the previous reply's
+                    // count — count 0 for it instead of crediting the old number.
+                    bool streamDataSeen = false;
+                    bool toolCallStreaming = false;
                     DateTime generationStartUtc = DateTime.UtcNow;
-                    DateTime lastTranscriptEmitUtc = DateTime.UtcNow;
+                    DateTime lastTranscriptEmitUtc = generationStartUtc;
+
+                    // Every streamed chunk — text, think or tool-call arguments — proves
+                    // generation is alive; the client's own [CONTEXT] status lines (also
+                    // sent via onToken) do not. This handler is also the H-85 length
+                    // check and the tool-call heartbeat; it runs for every chunk, with
+                    // or without a liveness clock. LiveGeneratedTokens has not yet
+                    // counted THIS chunk when it fires (one chunk late — fine).
+                    _llmClient.StreamDataReceived = () =>
+                    {
+                        streamDataSeen = true;
+                        liveness?.Tick("model output streaming");
+                        replyWatch.TryCancelForLimit(replyGuard, _llmClient.LiveGeneratedTokens);
+                        if (toolCallStreaming)
+                        {
+                            DateTime now = DateTime.UtcNow;
+                            if ((now - lastTranscriptEmitUtc).TotalSeconds >= heartbeatSeconds)
+                            {
+                                lastTranscriptEmitUtc = now;
+                                EmitToTurn("[LLM] writing a tool call... ~"
+                                    + _llmClient.LiveGeneratedTokens.ToString("N0")
+                                    + " tokens, "
+                                    + (int)(now - generationStartUtc).TotalSeconds
+                                    + "s into this response\n");
+                            }
+                        }
+                    };
 
                     // Fold a pending steer (devmind_task_steer) into this iteration's prompt,
                     // before it is sent — its own delimited block, never glued into the driver's
                     // synthetic re-trigger. An override on the last iteration is refused (Steer).
                     // No-op when no steer is pending.
                     DrainSteerIntoPrompt(ref currentPrompt);
+                    // Publish the watch only now: a steer enqueued while the drain was
+                    // running is already folded into this request, so it must not cancel
+                    // the reply it just joined. An override enqueued from here on cancels
+                    // it — CancelInFlightReply re-checks the mailbox, so a steer the
+                    // drain took in the meantime still does not cancel.
+                    _currentReplyWatch = replyWatch;
                     _autoThink.OnRequest();
                     InjectCarryNote(ref carryNote);
                     // Read now: ObserveTestRuns may switch thinking for the request after this one.
                     bool thinkingThisRequest = _options.ShowLlmThinking;
 
-                    await _llmClient.SendMessageAsync(
-                        currentPrompt,
-                        forceToolChoiceRequired: forceToolChoiceRequired,
-                        onToken: token =>
-                        {
-                            string visible = thinkFilter.Process(token, showThinking, out string thinkText);
-                            if (showThinking && !string.IsNullOrEmpty(thinkText))
-                            {
-                                EmitToTurn(thinkText);
-                                lastTranscriptEmitUtc = DateTime.UtcNow;
-                            }
-                            if (!string.IsNullOrEmpty(visible))
-                            {
-                                responseBuffer.Append(visible);
-                                EmitToTurn(visible);
-                                lastTranscriptEmitUtc = DateTime.UtcNow;
-                                return;
-                            }
-
-                            // Nothing visible this chunk — the model is inside a think
-                            // block. Heartbeat so an operator tailing the transcript can
-                            // tell "reasoning" from "wedged" (transcript-only breadcrumb;
-                            // never part of the response).
-                            thinkChars += token.Length;
-                            DateTime now = DateTime.UtcNow;
-                            if (!showThinking && (now - lastTranscriptEmitUtc).TotalSeconds >= HeartbeatSeconds)
-                            {
-                                lastTranscriptEmitUtc = now;
-                                EmitToTurn(
-                                    $"[LLM] reasoning… ~{thinkChars / 4:N0} think tokens, " +
-                                    $"{(int)(now - generationStartUtc).TotalSeconds}s into this response\n");
-                            }
-                        },
-                        onComplete: () => tcs.TrySetResult(true),
-                        onError: ex => tcs.TrySetException(ex),
-                        deferCompression: _state.ShellLoopPending,
-                        combinedSystemPrompt: BuildSystemPrompt(),
-                        cancellationToken: runCts.Token,
-                        taskScratchpad: _host.TaskScratchpad).ConfigureAwait(false);
-
                     try
                     {
+                        // The send stays INSIDE this try: the health probe at the top of
+                        // SendMessageAsync rethrows an OperationCanceledException before
+                        // its own try block, so awaiting it outside would let an override
+                        // steer landing during the probe escape and kill the whole job.
+                        await _llmClient.SendMessageAsync(
+                            currentPrompt,
+                            forceToolChoiceRequired: forceToolChoiceRequired,
+                            onToken: token =>
+                            {
+                                string visible = thinkFilter.Process(token, showThinking, out string thinkText);
+                                if (showThinking && !string.IsNullOrEmpty(thinkText))
+                                {
+                                    EmitToTurn(thinkText);
+                                    lastTranscriptEmitUtc = DateTime.UtcNow;
+                                }
+                                if (!string.IsNullOrEmpty(visible))
+                                {
+                                    responseBuffer.Append(visible);
+                                    EmitToTurn(visible);
+                                    lastTranscriptEmitUtc = DateTime.UtcNow;
+                                    return;
+                                }
+
+                                // Nothing visible this chunk — the model is inside a think
+                                // block. Heartbeat so an operator tailing the transcript can
+                                // tell "reasoning" from "wedged" (transcript-only breadcrumb;
+                                // never part of the response).
+                                thinkChars += token.Length;
+                                DateTime now = DateTime.UtcNow;
+                                if (!showThinking && (now - lastTranscriptEmitUtc).TotalSeconds >= heartbeatSeconds)
+                                {
+                                    lastTranscriptEmitUtc = now;
+                                    EmitToTurn(
+                                        $"[LLM] reasoning… ~{thinkChars / 4:N0} think tokens, " +
+                                        $"{(int)(now - generationStartUtc).TotalSeconds}s into this response\n");
+                                }
+                            },
+                            onComplete: () => tcs.TrySetResult(true),
+                            onError: ex => tcs.TrySetException(ex),
+                            deferCompression: _state.ShellLoopPending,
+                            combinedSystemPrompt: BuildSystemPrompt(),
+                            cancellationToken: replyCts.Token,
+                            taskScratchpad: _host.TaskScratchpad,
+                            onToolCallStart: () => toolCallStreaming = true).ConfigureAwait(false);
+
+                        // SendMessageAsync swallows OperationCanceledException itself: its
+                        // own catch returns without calling onComplete or onError, so a
+                        // reply cancelled by the length limit, an override steer, or a job
+                        // cancel makes the await above return NORMALLY with the tcs still
+                        // unset. Cancelling the tcs here turns that into the
+                        // OperationCanceledException the catch below handles — and a reply
+                        // that completed wins: onComplete already set the tcs, so
+                        // TrySetCanceled is a no-op and the reply is never treated as cut
+                        // (LlmClient stores the assistant message before calling
+                        // onComplete; the old registrations could fire in that gap).
+                        tcs.TrySetCanceled(replyCts.Token);
                         await tcs.Task.ConfigureAwait(false);
                     }
                     catch (OperationCanceledException)
                     {
-                        result.Cancelled = true;
-                        break;
+                        if (runCts.Token.IsCancellationRequested)
+                        {
+                            // Job cancel or stall timeout wins over everything.
+                            result.Cancelled = true;
+                            break;
+                        }
+                        if (!replyWatch.WasCut)
+                        {
+                            // Cancelled with no recorded cause: not a length-limit cut
+                            // and not a steer — the client's own HttpClient timeout
+                            // (waiting for response headers) is swallowed by the client
+                            // the same way cancellation is, and reaches here as an
+                            // unrecorded cancellation. Report it as the error it is
+                            // rather than a job cancel nobody issued.
+                            result.Error = "model request timed out";
+                            EmitToTurn("\n[HEADLESS ERROR] model request timed out\n");
+                            break;
+                        }
+
+                        // H-85: only this reply was cancelled. It is thrown away
+                        // completely: no assistant message was stored (LlmClient
+                        // stores it only after the stream finishes), no tool call
+                        // from it runs, ProcessIterationAsync is not called, and
+                        // the cut request's prompt stays in history as sent — the
+                        // next request must not send it again. forceToolChoiceRequired
+                        // keeps the cut request's value for the next one.
+                        // LiveGeneratedTokens is this reply's only when a chunk actually
+                        // arrived (see streamDataSeen); before the headers it still holds
+                        // the previous reply's count.
+                        int cutTokens = streamDataSeen ? _llmClient.LiveGeneratedTokens : 0;
+                        if (cutTokens > 0)
+                            tokenUsage.Add(new RequestUsage { Completion = cutTokens });
+                        if (replyWatch.CutByLimit)
+                        {
+                            bool stop = replyGuard.ObserveCutoff();
+                            _host.RecordHarnessNote(ReplyLengthGuard.Detail(
+                                cutTokens, replyGuard.Limit, replyGuard.ConsecutiveCutoffs));
+                            EmitToTurn(ReplyLengthGuard.TranscriptLine(
+                                cutTokens, replyGuard.Limit, replyGuard.ConsecutiveCutoffs) + "\n");
+                            if (stop)
+                            {
+                                result.RunawayReplyStopped = true;
+                                break;
+                            }
+                            // The harness note is the next request's message.
+                            currentPrompt = ReplyLengthGuard.Note(cutTokens, replyGuard.Limit);
+                        }
+                        else
+                        {
+                            // Override steer: not a runaway — no count, no cut-off
+                            // note. The steer folds into the next request at the
+                            // boundary from an empty prompt (its own block only).
+                            currentPrompt = string.Empty;
+                        }
+                        continue;
                     }
                     catch (Exception ex)
                     {
@@ -580,6 +714,14 @@ namespace DevMind
                         EmitToTurn($"\n[HEADLESS ERROR] {ex.Message}\n");
                         break;
                     }
+                    finally
+                    {
+                        if (ReferenceEquals(_currentReplyWatch, replyWatch))
+                            _currentReplyWatch = null;
+                    }
+
+                    // A reply that completed resets the H-85 consecutive-cut count.
+                    replyGuard.ObserveComplete();
 
                     lastResponse = responseBuffer.ToString();
                     {
@@ -673,6 +815,7 @@ namespace DevMind
             {
                 sw.Stop();
                 _currentTurnCts = null;
+                _currentReplyWatch = null; // no reply outlives the turn
                 _turnProgress = null;
                 _host.Liveness = null;
                 _driver.Liveness = null;
@@ -713,6 +856,9 @@ namespace DevMind
             result.ThinkBudgetCutoffs = _cutoffCarry.Cutoffs;
             result.ReasoningCarryNotes = _cutoffCarry.NotesInjected;
             result.ReasoningCarryEscalations = _cutoffCarry.Escalations;
+            // H-85: published once here, on every exit path — including the runaway
+            // stop, which breaks out of the loop but still reaches this line.
+            result.ReplyLengthCutoffs = replyGuard.Cutoffs;
             // HitDepthCap means the loop stopped BECAUSE of the cap (LoopDriver's
             // depth-cap terminal), not that the counter happened to reach it. Field
             // lesson: a run that finished with a clean task_done ON the cap boundary
@@ -725,7 +871,18 @@ namespace DevMind
             // claim failure that already resolved (or success that didn't). Field
             // evidence: "build still failing" at the cap of a job whose tree built
             // clean. Mark the answer itself — hit_depth_cap alone was overlooked.
-            if (result.HitDepthCap)
+            if (result.RunawayReplyStopped)
+            {
+                // H-85: three consecutive replies were cut off by the length limit. The
+                // answer says so plainly; the cut replies themselves were discarded.
+                result.Answer =
+                    "[INCOMPLETE — stopped by the harness: three replies in a row were cut off " +
+                    "for exceeding the per-reply token limit (runaway_reply). The work is NOT " +
+                    "trustworthy as-is. Judge the actual state from the action journal and " +
+                    "build_verification, or send devmind_task_continue to resume this conversation " +
+                    "where it left off.]\n\n" + result.Answer;
+            }
+            else if (result.HitDepthCap)
             {
                 result.Answer =
                     $"[INCOMPLETE — iteration cap ({effectiveMaxDepth}) reached; the text below is the " +
@@ -848,16 +1005,85 @@ namespace DevMind
                 EmitToTurn($"[STEER] superseded (not consumed): {superseded.Message}\n");
             }
 
-            // An override must not wait out a runaway command at the iteration boundary:
-            // cancel the in-flight shell call (the call only — the turn and the job keep
-            // running) so the loop reaches the boundary and folds the steer now. A suggest
-            // never interrupts, and neither does an override the boundary would refuse.
-            if (Steer.InterruptForOverride(result, mode, message,
+            // An override must not wait out a runaway command or reply at the iteration
+            // boundary: cancel the in-flight shell call or model reply (that call/reply
+            // only — the turn and the job keep running) so the loop reaches the boundary
+            // and folds the steer now. A suggest never interrupts, and neither does an
+            // override the boundary would refuse.
+            if (result?.Accepted == true && mode == SteerMode.Override
+                && !Steer.OverrideRefusedAtNextBoundary(_options.AgenticLoopMaxDepth, _state.AgenticDepth)
+                && CancelInFlightReply())
+            {
+                EmitToTurn("[STEER] override cancelled the in-flight model reply.\n");
+            }
+            else if (Steer.InterruptForOverride(result, mode, message,
                     _options.AgenticLoopMaxDepth, _state.AgenticDepth, _host.CancelInFlightShell))
             {
                 EmitToTurn("[STEER] override cancelled the in-flight shell call.\n");
             }
             return result;
+        }
+
+        // H-85: cancel the model reply in flight (only that reply — the turn goes on),
+        // recording the steer as the first cause so a simultaneous length-limit cut
+        // does not double-count. Returns false when no reply is in flight (between
+        // iterations the watch is null) or when the reply was already cancelled.
+        private bool CancelInFlightReply()
+        {
+            var watch = _currentReplyWatch;
+            // Read the watch first, then cancel only if a steer is still pending: the
+            // drain may have taken it in the meantime, and cancelling the reply that
+            // already carries it must not happen.
+            return watch != null && _steer.HasPending && watch.TryCancelForSteer();
+        }
+
+        // H-85: one reply's cancellation record. Both cancel paths (length limit on the
+        // worker thread, override steer on the MCP request thread) race to be first;
+        // the first one recorded wins, so a simultaneous limit+steer counts once.
+        private sealed class ReplyWatch
+        {
+            private readonly object _gate = new object();
+            private readonly CancellationTokenSource _cts;
+            private bool _cut;
+            private bool _byLimit;
+
+            public ReplyWatch(CancellationTokenSource cts) => _cts = cts;
+
+            public bool WasCut { get { lock (_gate) return _cut; } }
+            public bool CutByLimit { get { lock (_gate) return _byLimit; } }
+
+            /// <summary>Length-limit path: cancel only when over the limit and not already cut.</summary>
+            public bool TryCancelForLimit(ReplyLengthGuard guard, int liveTokens)
+            {
+                if (!guard.ExceedsLimit(liveTokens)) return false;
+                lock (_gate)
+                {
+                    if (_cut || _cts.IsCancellationRequested) return false;
+                    _cut = true;
+                    _byLimit = true;
+                }
+                return CancelSafely();
+            }
+
+            /// <summary>Override-steer path: cancel only when not already cut.</summary>
+            public bool TryCancelForSteer()
+            {
+                lock (_gate)
+                {
+                    if (_cut || _cts.IsCancellationRequested) return false;
+                    _cut = true;
+                    _byLimit = false;
+                }
+                return CancelSafely();
+            }
+
+            // A steer may land between the iteration scope disposing the source and
+            // the turn finally clearing the watch — never cancel a disposed source.
+            private bool CancelSafely()
+            {
+                try { _cts.Cancel(); return true; }
+                catch (ObjectDisposedException) { return false; }
+            }
         }
 
         // Feed this iteration's evidence to the harness nudges (H-25/H-26) and append any that
@@ -956,6 +1182,7 @@ namespace DevMind
             var pending = _steer.Take();
             if (pending == null) return;
 
+
             bool last = Steer.IsLastIteration(_options.AgenticLoopMaxDepth, _state.AgenticDepth);
             (currentPrompt, SteerDisposition disp) = Steer.Apply(currentPrompt, pending.Message, pending.Mode, last);
 
@@ -1001,6 +1228,10 @@ namespace DevMind
         /// <summary>Test seam — the content of every message in the client's stored history
         /// (H-71: the carry note must never be one of them).</summary>
         internal IReadOnlyList<string> HistoryContentsForTest => _llmClient.HistoryContentsForTest;
+
+        /// <summary>Test seam: the client's live generated-token counter for the
+        /// in-flight reply (pins "cut recorded before the job cancel" deterministically).</summary>
+        internal int LiveGeneratedTokensForTest => _llmClient.LiveGeneratedTokens;
 
         /// <summary>Adjusts the per-turn iteration cap for a continuation. Also the path a
         /// depth-cap auto-extension raises the cap through, mid-turn.</summary>

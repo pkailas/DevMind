@@ -61,7 +61,7 @@ namespace DevMind
         [JsonPropertyName("workingDirectory")]
         public string WorkingDirectory { get; set; } = null;
 
-        /// <summary>Persisted agentic depth cap (1-200). 0 means "not set" — the
+        /// <summary>Persisted agentic depth cap (1-300). 0 means "not set" — the
         /// startup default / CLI --max-depth applies instead.</summary>
         [JsonPropertyName("depthCap")]
         public int DepthCap { get; set; } = 0;
@@ -183,6 +183,14 @@ namespace DevMind
         /// explicit empty array turns detection off. Null is omitted on write.</summary>
         [JsonPropertyName("reasoningCutoffMarkers")]
         public List<string> ReasoningCutoffMarkers { get; set; } = null;
+
+        /// <summary>H-85: cut a headless job's single model reply off once it has generated
+        /// more than this many tokens (devmind.json "maxReplyTokens"). 0 or less = no
+        /// limit. Missing or non-numeric = the default
+        /// (<see cref="DevMind.ReplyLengthGuard.DefaultMaxReplyTokens"/>). Headless jobs
+        /// only; written on every Save like its integer neighbours.</summary>
+        [JsonPropertyName("maxReplyTokens")]
+        public int MaxReplyTokens { get; set; } = ReplyLengthGuard.DefaultMaxReplyTokens;
 
         /// <summary>Additional directories the MCP server may write under, on top of the
         /// working directory and any --dir / DEVMIND_ALLOWED_WRITE_ROOTS startup roots.
@@ -367,6 +375,12 @@ namespace DevMind
                             config.ReasoningCutoffMarkers.Add(el.GetString());
                     }
                 }
+
+                // H-85: missing or non-numeric keeps the default (ReplyLengthGuard); a
+                // numeric value, including 0 or less (no limit), is taken as written.
+                if (root.TryGetProperty("maxReplyTokens", out var mrt) && mrt.ValueKind == JsonValueKind.Number
+                    && mrt.TryGetInt32(out int mrtVal))
+                    config.MaxReplyTokens = mrtVal;
 
                 if (root.TryGetProperty("allowedWriteRoots", out var awr) && awr.ValueKind == JsonValueKind.Array)
                 {

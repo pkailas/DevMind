@@ -113,6 +113,37 @@ namespace DevMind.Core.Tests
         public int ChatPostCount { get { lock (RequestBodies) return RequestBodies.Count; } }
 
         /// <summary>
+        /// Test hook (H-85): when set, it is awaited after a chat POST's body is read and
+        /// before the SSE payload is written, so a test can cancel or steer the job while
+        /// its reply is still "streaming". Null = answer immediately, as before.
+        /// </summary>
+        public Func<Task>? BeforeChatResponse { get; set; }
+
+        /// <summary>
+        /// Test hook (H-85): when set, it is awaited after a GET probe's path is recorded
+        /// and before the probe is answered, so a test can steer the job while its send
+        /// is still in the connection-health probe. Null = answer immediately.
+        /// </summary>
+        public Func<Task>? BeforeGetResponse { get; set; }
+
+        /// <summary>
+        /// Test hook (H-85): when set, it is awaited after the first SSE chunk of a chat
+        /// reply has been written and before the rest, so a test can steer or cancel the
+        /// job mid-stream, after some chunks have arrived. Null = write the whole payload
+        /// at once, as before.
+        /// </summary>
+        public Func<Task>? AfterFirstChunk { get; set; }
+
+        /// <summary>
+        /// The first non-client-gone exception thrown inside the accept loop, or null.
+        /// Client-gone failures (IOException, SocketException, ObjectDisposedException)
+        /// are expected when a reply is cut and are swallowed; anything else — a hook
+        /// assertion, a real server error — is recorded here and rethrown from
+        /// <see cref="Dispose"/> so the test fails instead of hanging or passing silently.
+        /// </summary>
+        public Exception? AcceptLoopError { get; private set; }
+
+        /// <summary>
         /// The overflow rejection llama.cpp b10499 returns, with the counts a test chooses.
         /// Field order and wording copied from a live capture.
         /// </summary>
@@ -223,6 +254,8 @@ namespace DevMind.Core.Tests
                 catch (OperationCanceledException) { return; }
                 catch (SocketException) { return; }
 
+                try
+                {
                 using (tcp)
                 using (var stream = tcp.GetStream())
                 {
@@ -244,6 +277,9 @@ namespace DevMind.Core.Tests
                         lock (EmbeddingRequestBodies) EmbeddingRequestBodies.Add(body);
                         lock (RequestHeaders) RequestHeaders.Add(requestHeaders);
                     }
+
+                    if (isChatPost && BeforeChatResponse != null)
+                        await BeforeChatResponse().ConfigureAwait(false);
 
                     byte[] payload;
                     string contentType;
@@ -271,7 +307,12 @@ namespace DevMind.Core.Tests
                     }
                     else
                     {
-                        if (method == "GET") lock (GetPaths) GetPaths.Add(path);
+                        if (method == "GET")
+                        {
+                            lock (GetPaths) GetPaths.Add(path);
+                            if (BeforeGetResponse != null)
+                                await BeforeGetResponse().ConfigureAwait(false);
+                        }
                         string json = "{\"data\":[]}";
                         if (method == "GET" && GetResponses.TryGetValue(path, out var scripted))
                         {
@@ -288,8 +329,44 @@ namespace DevMind.Core.Tests
                         $"Content-Length: {payload.Length}\r\n" +
                         "Connection: close\r\n\r\n";
                     await stream.WriteAsync(Encoding.ASCII.GetBytes(headers));
-                    await stream.WriteAsync(payload);
-                    await stream.FlushAsync();
+                    if (isChatPost && AfterFirstChunk != null)
+                    {
+                        // Split the SSE payload at its first chunk boundary and hold the
+                        // rest: the client sees some chunks, the test steers or cancels,
+                        // then the remainder is written (to a client that may be gone).
+                        int split = Array.IndexOf(payload, (byte)'\n');
+                        if (split >= 0 && payload.Length > split + 1)
+                            split = Array.IndexOf(payload, (byte)'\n', split + 1);
+                        if (split > 0)
+                        {
+                            await stream.WriteAsync(payload.AsMemory(0, split + 1));
+                            await stream.FlushAsync();
+                            await AfterFirstChunk().ConfigureAwait(false);
+                            await stream.WriteAsync(payload.AsMemory(split + 1));
+                            await stream.FlushAsync();
+                        }
+                        else
+                        {
+                            await stream.WriteAsync(payload);
+                            await stream.FlushAsync();
+                        }
+                    }
+                    else
+                    {
+                        await stream.WriteAsync(payload);
+                        await stream.FlushAsync();
+                    }
+                }
+                }
+                catch (IOException) { /* client gone (H-85 cut) — keep accepting */ }
+                catch (SocketException) { /* client gone — keep accepting */ }
+                catch (ObjectDisposedException) { /* connection torn down — keep accepting */ }
+                catch (Exception ex)
+                {
+                    // Not a dead connection: a hook assertion or a real server error.
+                    // Record it so the test fails; do not end the accept loop over one
+                    // connection (the next request still needs an answer).
+                    if (AcceptLoopError == null) AcceptLoopError = ex;
                 }
             }
         }
@@ -364,6 +441,8 @@ namespace DevMind.Core.Tests
             _listener.Stop();
             try { _acceptLoop.Wait(2000); } catch { /* accept loop teardown races are fine */ }
             _cts.Dispose();
+            if (AcceptLoopError != null)
+                throw new InvalidOperationException("FakeSseServer accept loop failed", AcceptLoopError);
         }
     }
 

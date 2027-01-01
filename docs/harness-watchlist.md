@@ -1917,7 +1917,22 @@ Status values: **open**, **parked** (acknowledged, not scheduled), **fixed** (co
 - **Fix, DevMind (the one that would have caught job-153):** (a) watch the whole stream, tool-call arguments included: when a reply
   passes a limit or repeats itself, end it, tell the model to decide and take the next step, and journal it; (b) write a heartbeat
   to the transcript while a tool call streams; (c) an override steer cuts off a reply in progress, as it already does a shell command.
-- **Status:** parked (Paul, 2027-01-01) - fix when the Q4 / Q8 comparison test is finished.
+  Built as a plain length limit only (no repetition detector): devmind.json "maxReplyTokens" (default 30000, 0 or less = no limit)
+  caps one reply's generated tokens via `LlmClient.LiveGeneratedTokens` (reasoning, content and tool-call arguments all count; on
+  Basalt, with no live usage, that is a chunk count somewhat below the real token count). Each reply gets its own token source
+  linked to the turn's, so a cut discards only that reply: no tool call from it runs, the next request carries a harness note
+  ("take one small next step; write a large file in several parts with create_file first, then append_file for the rest"), the cut is journaled
+  (RecordHarnessNote, "[GUARD] ..." transcript line) and its tokens still count toward tokens_out. Three consecutive cuts stop
+  the turn as stopped_incomplete with incomplete reason "runaway_reply"; a completed reply resets the count. Result field
+  reply_length_cutoffs (HeadlessAgentResult, devmind_task_result, result sidecar). An override steer cancels a reply in flight
+  (and folds into the next request), without counting toward the three; an override the next boundary would
+  refuse (last iteration) does not cut a reply; a suggest never cancels; a job cancel / stall timeout
+  still wins as Cancelled. A "[LLM] writing a tool call... ~N tokens, Xs into this response" heartbeat lands every
+  ReplyHeartbeatSeconds (30, injectable) of silence while a tool call streams. Images from view_image last for one request
+  only, so a cut reply loses them and the model must view them again.
+  A request that times out without an answer (HttpClient, 10 minutes) now fails the job with "model request timed out" instead of
+  hanging until the stall timeout.
+- **Status:** fixed, not deployed.
 
 ### H-86 - Auto handoff in place of the brainwash (port from DevMX)
 - **Raised:** 2027-01-01 (Paul): "auto handoff is better than lobotomizing". DevMX has it since 2026-12-24/25 (3dab0f9, ff891a2);
@@ -1946,4 +1961,5 @@ Status values: **open**, **parked** (acknowledged, not scheduled), **fixed** (co
 - **Cause:** `HeadlessSession.RunTurnAsync` breaks out of the loop on any exception from the send; nothing retries.
 - **Proposed fix:** retry a request that failed before any output arrived (a short wait, then up to two more tries), and journal each
   retry. Leave a server's own refusal (4xx) as it is. Decide what to do when the connection drops in the middle of a reply.
+  A request timeout ("model request timed out", since H-85) ends the job in the same way and belongs to this item.
 - **Status:** open (Paul, 2027-01-01) - after H-85.

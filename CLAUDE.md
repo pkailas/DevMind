@@ -179,7 +179,7 @@ same thing. Grouping follows `HelpGroups`.
 | `/system_prompt` | Display the assembled system prompt |
 | `/prompt [name\|default]` | Show system-prompt state (file, active profile, saved profiles, size), or switch this session to a saved prompt in `%APPDATA%\devmind\prompts`; `default` restores the chain |
 | **Context** | |
-| `/depth-cap [N]` | Show or set agentic depth cap (1-200) |
+| `/depth-cap [N]` | Show or set agentic depth cap (1-300) |
 | `/context-limit [1-99\|off]` | Show or set the context-window % at which the loop pauses to ask |
 | `/cache` | Show nearline cache stats (in-memory + disk tiers, session counters) |
 | `/output-lines [N]` | Show or set the transcript line cap for tool output (0 = uncapped) |

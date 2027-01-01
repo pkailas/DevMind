@@ -174,7 +174,7 @@ namespace DevMind.Core.Tests
 
             var (x, _) = Extender(originalCap: 200);
             Assert.Equal(300, x.Decide(200, 200, new LoopState(), null, 0).NewCap);
-            Assert.Equal(400, x.Decide(300, 300, new LoopState(), null, 0).NewCap);   // past the 200 clamp
+            Assert.Equal(400, x.Decide(300, 300, new LoopState(), null, 0).NewCap);   // past the 300 clamp
         }
 
         [Fact]

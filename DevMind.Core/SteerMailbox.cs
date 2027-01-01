@@ -66,6 +66,16 @@ namespace DevMind
         public bool IsTurnOpen { get { lock (_lock) return _turnInProgress; } }
 
         /// <summary>
+        /// Whether a steer is pending right now (under the lock). The headless loop reads
+        /// this before cancelling an in-flight reply for an override: the drain may have
+        /// taken the steer in the meantime, and the reply that already carries it must
+        /// not be cancelled. A later drain still takes the steer this reports, so the
+        /// check is advisory — but between iterations it is the only signal that a
+        /// pending steer exists at all.
+        /// </summary>
+        public bool HasPending { get { lock (_lock) return _pending != null; } }
+
+        /// <summary>
         /// Opens the steer window for a turn. Setting the flag and clearing any stale
         /// pending steer is ONE lock acquisition. A pending steer here is an invariant
         /// violation — the previous turn's atomic close must have taken it — so it is
