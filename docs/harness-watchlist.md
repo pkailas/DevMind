@@ -1895,21 +1895,28 @@ Status values: **open**, **parked** (acknowledged, not scheduled), **fixed** (co
   tests; both restored, green.
 - **Status:** fixed, deployed 1.0.645 (2026-12-05) - commit 7776a0f.
 
-### H-85 - Nothing stops a runaway thought inside a single model reply
+### H-85 - Nothing stops a runaway inside a single model reply
 - **First seen:** 2027-01-01 - job-153 (Muse Glimmer 1.5, Unsloth Q4, backend "unsloth", slot 0; model comparison test).
 - **Symptom:** after iteration 32 the model streamed one reply for more than 10 minutes and past 103,000 tokens with no tool call.
-  The transcript and dm-watch looked frozen (thinking is not shown), and a steer could not reach it. The speed (about 150 tok/s
-  against about 35 on the other busy slots) suggests repeated text; the text itself was not seen.
+  The transcript and dm-watch looked frozen, and a steer could not reach it. The speed (about 150 tok/s against about 35 on the
+  other busy slots) suggests repeated text; the text itself was not seen.
+- **Most likely a runaway tool call, not a thought:** thinking was shown (DEVMIND_TASK_SHOW_THINKING=1), so a thought would have
+  appeared in the transcript, and none did. Streamed tool-call arguments never pass through `onToken` (`LlmClient`), and
+  `HeadlessAgent` passes no `onToolCallStart`, so an MCP job writes nothing at all while the model streams a tool call.
 - **Cause:** every guard works between iterations: repeated failures, repeated reads, replies without a tool call. The stall clock
   counts each streamed chunk as progress. The request carries no max_tokens, and the Glimmer launchers have no --reasoning-budget
   (llama-server default: unrestricted), so the only ceiling is the context window.
-- **Fix, server:** add --reasoning-budget and --reasoning-budget-message to the Glimmer launchers in C:\Users\pkailas\llm-launchers
-  (start-007-glimmer.bat, start-glimmer-unsloth.bat, start-glimmer-unsloth-q8.bat). Starting guess 16000; set it from the test
-  runs' token counts. Confirm that it really cuts Glimmer's thinking off. The message must start with "I have thought about this long
+- **Fix, server (stops a runaway thought only, not a runaway tool call):** on Basalt, the default backend, set
+  reasoning-budget-tokens in G:\basalt\glimmer_nvfp4.json (none set today). Basalt ends the thought silently, without a closing
+  message, so the H-71 carry note does not fire there. On llama-server, add --reasoning-budget and --reasoning-budget-message to the
+  Glimmer launchers in C:\Users\pkailas\llm-launchers (start-007-glimmer.bat, start-glimmer-unsloth.bat,
+  start-glimmer-unsloth-q8.bat). Starting guess 16000; set it from the test runs' token counts. Confirm that it really cuts
+  Glimmer's thinking off. The llama-server message must start with "I have thought about this long
   enough" (the default marker in ReasoningCutoff.cs), or the H-71 carry note does not fire; "Stop thinking now and give your answer"
   made the 27B stop without a tool call (Nov 2026).
-- **Fix, DevMind:** (a) watch the stream: when a thought passes a limit or repeats itself, end that reply, tell the model to decide
-  and take the next step, and journal it; (b) an override steer cuts off a reply in progress, as it already does a shell command.
+- **Fix, DevMind (the one that would have caught job-153):** (a) watch the whole stream, tool-call arguments included: when a reply
+  passes a limit or repeats itself, end it, tell the model to decide and take the next step, and journal it; (b) write a heartbeat
+  to the transcript while a tool call streams; (c) an override steer cuts off a reply in progress, as it already does a shell command.
 - **Status:** parked (Paul, 2027-01-01) - fix when the Q4 / Q8 comparison test is finished.
 
 ### H-86 - Auto handoff in place of the brainwash (port from DevMX)
@@ -1924,7 +1931,8 @@ Status values: **open**, **parked** (acknowledged, not scheduled), **fixed** (co
   conversation as it was BEFORE compaction, add the caller's brief and any steers word for word, and start a fresh context from it.
   MCP jobs: always automatic, same job id, slot and working tree, journaled. TUI: `/handoff auto|ask` as in DevMX. It replaces the
   brainwash. Reference: DevMX `AgenticLoop.Handoff.cs`, docs/Developer-Guide.md "Context management".
-- **Need so far:** low. Of nine recent jobs checked, one compacted (job-133, at 96%, once, about 198,000 tokens freed) and it finished.
+- **Need so far:** low. Of nine recent jobs checked, one compacted (job-133, at 98%, once, about 198,000 tokens freed). Its summary
+  failed ("unknown error"), and the job ended as stopped_incomplete; whether the compaction caused that was not checked.
 - **Seen live 2027-01-01 (job-179, 61 files edited):** compaction at 258,238 tokens (98%) trimmed 133 messages to about 15,500 and kept
   a 570-token summary. It freed enough, so the "frees too little" trigger above would not have fired; the thin summary is the weak spot.
   The job went on well because a caller steer a minute earlier had made it write its work list to a file. Consider handing off at the
