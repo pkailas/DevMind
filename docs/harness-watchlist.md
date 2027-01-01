@@ -1938,3 +1938,12 @@ Status values: **open**, **parked** (acknowledged, not scheduled), **fixed** (co
   The job went on well because a caller steer a minute earlier had made it write its work list to a file. Consider handing off at the
   FIRST compaction instead of only after repeated ones.
 - **Status:** parked (Paul, 2027-01-01) - after H-85.
+
+### H-87 - One failed model request ends the whole job
+- **First seen:** 2027-01-01 - job-199 (Muse Glimmer 1.5 on Basalt, 55 iterations in, 243 s).
+- **Symptom:** "[HEADLESS ERROR] An error occurred while sending the request." and state `failed`. The three other jobs on the same
+  server carried on. Why the connection failed is not known. `devmind_task_continue` (job-206) finished the work without trouble.
+- **Cause:** `HeadlessSession.RunTurnAsync` breaks out of the loop on any exception from the send; nothing retries.
+- **Proposed fix:** retry a request that failed before any output arrived (a short wait, then up to two more tries), and journal each
+  retry. Leave a server's own refusal (4xx) as it is. Decide what to do when the connection drops in the middle of a reply.
+- **Status:** open (Paul, 2027-01-01) - after H-85.
