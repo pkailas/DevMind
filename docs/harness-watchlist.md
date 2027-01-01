@@ -1932,7 +1932,7 @@ Status values: **open**, **parked** (acknowledged, not scheduled), **fixed** (co
   only, so a cut reply loses them and the model must view them again.
   A request that times out without an answer (HttpClient, 10 minutes) now fails the job with "model request timed out" instead of
   hanging until the stall timeout.
-- **Status:** fixed, not deployed.
+- **Status:** fixed, deployed 1.0.668 (2027-01-01) - commit 489df8f.
 
 ### H-86 - Auto handoff in place of the brainwash (port from DevMX)
 - **Raised:** 2027-01-01 (Paul): "auto handoff is better than lobotomizing". DevMX has it since 2026-12-24/25 (3dab0f9, ff891a2);
