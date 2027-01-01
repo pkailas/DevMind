@@ -57,13 +57,16 @@ namespace DevMind.Core.Tests
         {
             // A larger explicit timeout must be reported verbatim too — a caller that
             // asked for 300s should be told "300 seconds", never 120.
+            // The 1s cancellation beats the 300s timeout; 1s is ample margin
+            // over the ~50ms process spawn and keeps the wait honest (the
+            // cancellation, not the timeout, is what ends the call).
             string command = OperatingSystem.IsWindows() ? "Start-Sleep 10" : "sleep 10";
 
             var runner = new ShellRunner(_dir);
             var (output, exitCode) = await runner.ExecuteAsync(command, timeoutSeconds: 300,
-                cancellationToken: new CancellationTokenSource(2000).Token);
+                cancellationToken: new CancellationTokenSource(1000).Token);
 
-            // A 2s cancellation beats the 300s timeout, so no timeout line is emitted —
+            // A 1s cancellation beats the 300s timeout, so no timeout line is emitted —
             // but if one WERE emitted for any reason it must carry the real value.
             if (output.Contains("timed out", System.StringComparison.OrdinalIgnoreCase))
             {

@@ -105,6 +105,32 @@ namespace DevMind.Core.Tests
             host.Dispose(); // idempotent
         }
 
+        // ── KNOWN WEAKNESS pinned, H-88: push server that never publishes ──
+        // A push-model server that stays silent on didOpen makes
+        // GetDiagnosticsAsync wait out the full 8 s publishDiagnostics
+        // timeout and then report "no issues reported" — a timeout dressed
+        // as a clean file. The WaitForDiagnosticsAsync timeout is
+        // indistinguishable from an empty publish at the host, so this pins
+        // today's (wrong) behaviour; the fix belongs in production and is
+        // tracked as H-88 in docs/harness-watchlist.md. Do not "fix" this
+        // test by changing the expectation without fixing the host.
+        [Fact]
+        public async Task SilentPushServer_TimeoutIsPinnedAsNoIssuesReported_KnownWeaknessH88()
+        {
+            using var fake = new FakeLspServer.FakeLspExecutable(publishDiagnostics: false);
+            using var host = MakeHost(fake);
+
+            var sw = Stopwatch.StartNew();
+            string result = await host.GetDiagnosticsAsync(Path.Combine(_dir, "Dummy.cs"), CancellationToken.None);
+            sw.Stop();
+
+            // The 8 s wait really happened (a publish would have returned at once),
+            // yet the result claims a clean file.
+            Assert.True(sw.Elapsed >= TimeSpan.FromSeconds(7),
+                $"expected the 8 s publishDiagnostics timeout, got {sw.Elapsed}");
+            Assert.Contains("no issues reported", result);
+        }
+
         // ── Happy path: start then dispose stops the process ───────────────
         [Fact]
         public async Task SuccessfulStart_ThenDispose_StopsProcess()

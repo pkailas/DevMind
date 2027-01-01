@@ -179,6 +179,9 @@ namespace DevMind.Core.Tests
                 var host = new BufferedAgenticHost(dir) { Liveness = live };
                 IAgenticHost h = host;
 
+                // 3 replies at the 1 s default interval: the poll loop below
+                // needs several windows to observe the transient line tick
+                // while the command is still running.
                 const string command = "ping -n 3 127.0.0.1";
                 var run = h.RunShellAsync(command, 30);
 

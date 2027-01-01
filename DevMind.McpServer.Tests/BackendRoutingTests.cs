@@ -266,11 +266,13 @@ namespace DevMind.McpServer.Tests
         [Fact]
         public async Task UnreachableBackend_RefusesNamingTheBackend()
         {
-            var probe = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
-            probe.Start();
-            int port = ((System.Net.IPEndPoint)probe.LocalEndpoint).Port;
-            probe.Stop();
-            WriteConfig("{ \"backends\": { \"dead\": { \"endpoint\": \"http://127.0.0.1:" + port +
+            // Accept-and-reset endpoint: the health probe dies in the socket
+            // layer at once instead of paying the ~2 s refused-connection
+            // retry. ProbeModelServerAsync catches the exception either way
+            // and refuses naming the backend; ManualContextSizeSyncTests
+            // keeps a really closed port where the probe must suspend.
+            using var dead = new DevMind.Core.Tests.ResettingEndpoint();
+            WriteConfig("{ \"backends\": { \"dead\": { \"endpoint\": \"" + dead.BaseUrl +
                         "/v1\" } }, \"defaultBackend\": \"dead\" }");
             using var mgr = new AgentJobManager();
             var tools = new AgentTaskTools(mgr);

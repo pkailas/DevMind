@@ -117,8 +117,11 @@ namespace DevMind.Core.Tests
                 using var job = new CancellationTokenSource();
                 using var interrupt = new CancellationTokenSource();
                 var lines = new Lines();
+                // timeout route: 2s is ample for the nested child to start
+                // (marker poll below) and still proves the timeout reap; the
+                // duration itself is not asserted, only the reap outcome.
                 var run = new ShellRunner(_dir).ExecuteAsync(
-                    NestedChild, job.Token, route == "timeout" ? 3 : 60, lines, detach, interrupt.Token);
+                    NestedChild, job.Token, route == "timeout" ? 2 : 60, lines, detach, interrupt.Token);
 
                 int child = await ChildPidAsync();
                 if (route == "job-cancel") job.Cancel();

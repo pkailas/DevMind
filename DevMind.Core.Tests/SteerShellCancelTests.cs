@@ -129,10 +129,13 @@ namespace DevMind.Core.Tests
         {
             if (!CanRunShell) return;
 
+            // 3s sleep, 2.5s floor: the turn must still be dominated by the
+            // sleep (a cancelled call returns in well under a second), so the
+            // margin stays safe on a busy machine.
             var (result, elapsed, requests) = await RunTurnWithSteerAsync(
-                4, "also note the timing", SteerMode.Suggest);
+                3, "also note the timing", SteerMode.Suggest);
 
-            Assert.True(elapsed >= TimeSpan.FromSeconds(3), $"turn took only {elapsed} — the sleep was cut short");
+            Assert.True(elapsed >= TimeSpan.FromSeconds(2.5), $"turn took only {elapsed} — the sleep was cut short");
             Assert.Null(result.Error);
             Assert.False(result.Cancelled);
             Assert.DoesNotContain("Cancelled by the driver's override steer", requests[1]);
@@ -151,9 +154,9 @@ namespace DevMind.Core.Tests
             // maxDepth 1: the boundary after this call is the last iteration, which refuses
             // an override — so cancelling the call for it would buy nothing.
             var (result, elapsed, requests) = await RunTurnWithSteerAsync(
-                4, "abort", SteerMode.Override, maxDepth: 1);
+                3, "abort", SteerMode.Override, maxDepth: 1);
 
-            Assert.True(elapsed >= TimeSpan.FromSeconds(3), $"turn took only {elapsed} — the sleep was cut short");
+            Assert.True(elapsed >= TimeSpan.FromSeconds(2.5), $"turn took only {elapsed} — the sleep was cut short");
             Assert.Null(result.Error);
             Assert.DoesNotContain("Cancelled by the driver's override steer", requests[1]);
             Assert.True(Assert.Single(result.Actions, a => a.Kind == "shell").Success);
@@ -246,7 +249,9 @@ namespace DevMind.Core.Tests
             int pid = int.Parse(m.Groups[1].Value);
             try
             {
-                await Task.Delay(2_000);
+                // 1s is ample for a kill to take effect on a just-started
+                // child; the previous 2s was grace, not evidence.
+                await Task.Delay(1_000);
                 Assert.True(IsOurChildAlive(pid), $"detached child PID {pid} was killed by the steer cancel");
             }
             finally

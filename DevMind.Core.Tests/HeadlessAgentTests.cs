@@ -497,8 +497,15 @@ namespace DevMind.Core.Tests
             try
             {
                 using var console = new ConsoleGuard();
+                // Accept-and-reset endpoint: the first request dies in the
+                // socket layer at once, instead of paying the ~2 s Windows
+                // refused-connection retry on a closed port. The error path
+                // under test is the same (a transport failure on the first
+                // request); VisionNoteClientTests keeps the really-closed-
+                // port keeper for the reachability probe.
+                using var dead = new ResettingEndpoint();
                 var result = await HeadlessAgent.RunAsync(
-                    "Anything.", Options(), "http://127.0.0.1:1/v1", apiKey: null!,
+                    "Anything.", Options(), dead.BaseUrl + "/v1", apiKey: null!,
                     workingDirectory: _dir, buildCommand: "dotnet build",
                     ct: CancellationToken.None,
                     promptFilePath: NoPromptFile);

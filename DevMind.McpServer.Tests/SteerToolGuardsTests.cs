@@ -303,7 +303,10 @@ namespace DevMind.McpServer.Tests
             // ended, flag cleared) for as long as this delay runs.
             mgr.BuildRunnerOverride = async (_, ct) =>
             {
-                await Task.Delay(2500, ct);
+                // 1.5s hold: the test polls for the Running-but-no-turn window
+                // (turn done, verification holding), so the hold only needs to
+                // outlast that poll loop plus a steer round-trip, not 2.5s.
+                await Task.Delay(1500, ct);
                 return new DevMind.McpServer.BuildVerification
                 {
                     Command = "dotnet build", ExitCode = 0, OutputTail = "Build succeeded.",
@@ -349,7 +352,10 @@ namespace DevMind.McpServer.Tests
             using var mgr = new DevMind.McpServer.AgentJobManager();
             mgr.BuildRunnerOverride = async (_, ct) =>
             {
-                await Task.Delay(2500, ct);
+                // 1.5s hold: the test polls for the Running-but-no-turn window
+                // (turn done, verification holding), so the hold only needs to
+                // outlast that poll loop plus a steer round-trip, not 2.5s.
+                await Task.Delay(1500, ct);
                 return new DevMind.McpServer.BuildVerification
                 {
                     Command = "dotnet build", ExitCode = 0, OutputTail = "Build succeeded.",

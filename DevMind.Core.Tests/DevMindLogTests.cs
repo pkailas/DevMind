@@ -73,6 +73,21 @@ namespace DevMind.Core.Tests
             return sr.ReadToEnd();
         }
 
+        /// <summary>Lines this test wrote, foreign lines dropped. Other tests leave
+        /// fire-and-forget background work behind (ManualContextSizeSyncTests starts
+        /// LlmClient.Configure on a closed port; its detection logs through the static
+        /// DevMindLog seconds later, into whatever DEVMIND_GLOBAL_DIR is current then).
+        /// Those lines carry the "  [DevMind] " prefix of the production format
+        /// (timestamp, pid, message). Filter them OUT only — do not keep only
+        /// [TestComponent] lines — so a torn or corrupt own line still fails the count
+        /// assertions that use this.</summary>
+        private static string[] OwnLines(string path)
+            => ReadShared(path)
+                .Split('\n', StringSplitOptions.RemoveEmptyEntries)
+                .Select(l => l.TrimEnd('\r'))
+                .Where(l => !l.Contains("  [DevMind] ", StringComparison.Ordinal))
+                .ToArray();
+
         // ── A line actually lands ───────────────────────────────────────────────
 
         [Fact]
@@ -97,8 +112,7 @@ namespace DevMind.Core.Tests
         {
             DevMindLog.Write("[TestComponent] multi\r\nline\nmessage");
 
-            string[] lines = ReadShared(DevMindLog.CurrentLogPath)
-                .Split('\n', StringSplitOptions.RemoveEmptyEntries);
+            string[] lines = OwnLines(DevMindLog.CurrentLogPath);
 
             Assert.Single(lines);
             Assert.Contains("multi line message", lines[0]);
@@ -187,10 +201,7 @@ namespace DevMind.Core.Tests
 
             Assert.True(failures.IsEmpty, "DevMindLog.Write threw: " + string.Join("; ", failures.Select(e => e.Message)));
 
-            string[] lines = ReadShared(DevMindLog.CurrentLogPath)
-                .Split('\n', StringSplitOptions.RemoveEmptyEntries)
-                .Select(l => l.TrimEnd('\r'))
-                .ToArray();
+            string[] lines = OwnLines(DevMindLog.CurrentLogPath);
 
             Assert.Equal(writers * perWriter, lines.Length);
 
@@ -243,8 +254,7 @@ namespace DevMind.Core.Tests
             Assert.True(failures.IsEmpty, "sweep/write threw: " + string.Join("; ", failures.Select(e => e.Message)));
 
             // The active file survived the sweep and still holds every line.
-            string content = ReadShared(DevMindLog.CurrentLogPath);
-            Assert.Equal(200, content.Split('\n', StringSplitOptions.RemoveEmptyEntries).Length);
+            Assert.Equal(200, OwnLines(DevMindLog.CurrentLogPath).Length);
         }
 
         // ── Retention: the bound, not just "cleanup ran" ────────────────────────

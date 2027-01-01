@@ -1963,3 +1963,11 @@ Status values: **open**, **parked** (acknowledged, not scheduled), **fixed** (co
   retry. Leave a server's own refusal (4xx) as it is. Decide what to do when the connection drops in the middle of a reply.
   A request timeout ("model request timed out", since H-85) ends the job in the same way and belongs to this item.
 - **Status:** open (Paul, 2027-01-01) - after H-85.
+
+### H-88 - Push-model server that never publishes is reported as a clean file
+- **First seen:** 2027-01-01 - pinned by `SilentPushServer_TimeoutIsPinnedAsNoIssuesReported_KnownWeaknessH88` (LanguageServerHostStartTests, `publishDiagnostics: false` fake).
+- **Symptom:** `get_diagnostics` on a push-model server (csharp-ls / TypeScript) that stays silent on `didOpen` waits the full 8 s `publishDiagnostics` timeout, then reports "no issues reported" for the file — a timeout that reads as a clean file.
+- **Cause:** `LspClient.WaitForDiagnosticsAsync` returns an empty list both when the server publishes an empty diagnostics list and when the timeout elapses, so `LanguageServerHost.GetDiagnosticsAsync` (push branch, ~lines 113-127) cannot tell the two apart. Push servers start `Ready` (no project-init gate), so the empty result takes the confirmed-clean branch instead of the not-ready / degraded honesty paths.
+- **Where:** `DevMind.Core/LanguageServerHost.cs` `GetDiagnosticsAsync`, `DevMind.Core/LspClient.cs` `WaitForDiagnosticsAsync`.
+- **Proposed fix:** make the wait distinguish "server did not answer in time" from an empty publish (e.g. return a timeout signal / null on elapse instead of an empty list) and have the host say the server did not answer in time, not that the file is clean. Until then, the pinning test documents the weakness rather than the desired behaviour.
+- **Status:** open (Paul, 2027-01-01).

@@ -25,6 +25,8 @@
     <Compile Include="..\DevMind.Core.Tests\Shared\ReadToolGolden.cs" Link="Shared\ReadToolGolden.cs" />
     <!-- Fake language server published at test time, shared with Core.Tests. -->
     <Compile Include="..\DevMind.Core.Tests\Shared\FakeLspServer.cs" Link="Shared\FakeLspServer.cs" />
+    <!-- Accept-and-reset loopback endpoint for "backend is down" tests, shared with Core.Tests. -->
+    <Compile Include="..\DevMind.Core.Tests\Shared\ResettingEndpoint.cs" Link="Shared\ResettingEndpoint.cs" />
   </ItemGroup>
 
   <ItemGroup>

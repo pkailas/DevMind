@@ -26,7 +26,12 @@ namespace DevMind.Core.Tests
         private string? _savedFetch = null;
         private bool _hadSearch, _hadFetch;
 
-        private const string UnreachableUrl = "http://127.0.0.1:1"; // nothing listens here
+        // The transport-failure tests point at a ResettingEndpoint (accepts
+        // and closes at once) instead of a closed port: same
+        // HttpRequestException, no ~2 s Windows refused-connection retry.
+        // This one class is the per-area keeper of the really-closed-port
+        // behaviour — the search path below still proves a refused connect
+        // is reported as a transport failure.
 
         public WebToolsFailureMessageTests()
         {
@@ -59,10 +64,11 @@ namespace DevMind.Core.Tests
         [Fact]
         public async Task WebSearch_TransportFailure_IsReportedAsTransportNotParse()
         {
-            // 127.0.0.1:1 has no listener: the request dies in the socket layer
+            // A closed port: the request dies in the socket layer
             // (HttpRequestException). The message must identify a transport
-            // failure, not a response-parse problem.
-            PointBothAt(UnreachableUrl);
+            // failure, not a response-parse problem. Kept on a really closed
+            // port — the reset helper covers the other transport cases.
+            PointBothAt("http://127.0.0.1:1");
             string result = await WebTools.WebSearchAsync("anything", null);
 
             Assert.Contains("web_search error", result);
@@ -73,7 +79,8 @@ namespace DevMind.Core.Tests
         [Fact]
         public async Task WebFetch_TransportFailure_IsReportedAsTransportNotParse()
         {
-            PointBothAt(UnreachableUrl);
+            using var dead = new ResettingEndpoint();
+            PointBothAt(dead.BaseUrl);
             string result = await WebTools.WebFetchAsync("http://example.invalid/page");
 
             Assert.Contains("web_fetch error", result);
@@ -103,7 +110,8 @@ namespace DevMind.Core.Tests
         {
             // The core of the finding: two different causes must yield two
             // different messages an agent can act on differently.
-            PointBothAt(UnreachableUrl);
+            using var dead = new ResettingEndpoint();
+            PointBothAt(dead.BaseUrl);
             string transportMsg = await WebTools.WebSearchAsync("anything", null);
 
             PointBothAt(StartGarbageJsonListener());

@@ -266,12 +266,14 @@ namespace DevMind.McpServer.Tests
         [Fact]
         public async Task Disposed_when_failed()
         {
-            // A port nothing listens on: the turn fails on the first request.
-            var probe = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
-            probe.Start();
-            int port = ((System.Net.IPEndPoint)probe.LocalEndpoint).Port;
-            probe.Stop();
-            Environment.SetEnvironmentVariable("DEVMIND_ENDPOINT", $"http://127.0.0.1:{port}/v1");
+            // An accept-and-reset endpoint: the turn fails on the first
+            // request at once, instead of paying the ~2 s Windows
+            // refused-connection retry on a closed port. The job still
+            // reaches Failed (the LLM request dies in the socket layer
+            // either way); WebToolsFailureMessageTests keeps a really
+            // closed port for the transport-message distinction.
+            using var dead = new DevMind.Core.Tests.ResettingEndpoint();
+            Environment.SetEnvironmentVariable("DEVMIND_ENDPOINT", $"{dead.BaseUrl}/v1");
 
             var (mgr, made) = Manager();
             using (mgr)

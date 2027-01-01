@@ -4,7 +4,13 @@ namespace DevMind.Core.Tests
 {
     public class SqlExecutorTests
     {
-        private static string FakeConnectionString => "Server=localhost;Database=test;Trusted_Connection=True;";
+        // Connect Timeout=1: the "allowed" tests only assert the guard did
+        // not reject them; they then fail on connect against a server that
+        // is not there. Without the cap that wait is SqlClient's 15 s
+        // default, which is what made ExecuteQuery_WithCteSelect_Allowed
+        // take 15 s. The rejected tests never open a connection, so the
+        // cap changes nothing for them.
+        private static string FakeConnectionString => "Server=localhost;Database=test;Trusted_Connection=True;Connect Timeout=1;";
 
         [Fact]
         public void ExecuteQuery_WithCteDelete_Rejected()

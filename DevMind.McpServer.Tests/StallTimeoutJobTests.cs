@@ -167,7 +167,9 @@ namespace DevMind.McpServer.Tests
         [Fact]
         public async Task LongShellCommand_ThatStreamsOutput_IsNotKilled()
         {
-            const string command = "ping -n 5 127.0.0.1";
+            // 4 replies: enough for the >= 3 distinct-line assertion with the
+            // 10 ms poll below, one fewer 1 s ping interval than before.
+            const string command = "ping -n 4 127.0.0.1";
             var clock = new StallManualClock(Start);
             using var server = new ScriptedLlmServer(async (post, stream, ct) =>
             {

@@ -26,9 +26,24 @@ namespace DevMind.Core.Tests
         public async Task IsReachable_DeadEndpoint_ReturnsFalseWithoutThrowing()
         {
             // Nothing listens here → connection refused → must resolve to false, not throw,
-            // so the caller can warn and offer the fallback.
+            // so the caller can warn and offer the fallback. This is the
+            // reachability-probe keeper on a really closed port: a reset
+            // would also resolve to false, but the refused-connect path is
+            // the one a dead vision endpoint actually produces.
             bool up = await VisionNoteClient.IsReachableAsync(
                 "http://127.0.0.1:59997/v1", "", TimeSpan.FromSeconds(2), CancellationToken.None);
+            Assert.False(up);
+        }
+
+        [Fact]
+        public async Task IsReachable_ResetEndpoint_ReturnsFalseWithoutThrowing()
+        {
+            // The fast equivalent used by the other unreachable-endpoint
+            // tests: a server that accepts and drops the connection must
+            // also resolve to false, not throw.
+            using var dead = new ResettingEndpoint();
+            bool up = await VisionNoteClient.IsReachableAsync(
+                dead.BaseUrl + "/v1", "", TimeSpan.FromSeconds(2), CancellationToken.None);
             Assert.False(up);
         }
     }

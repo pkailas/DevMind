@@ -76,8 +76,10 @@ namespace DevMind.Core.Tests
 
             try
             {
-                // Same grace the negative test allows, so "alive" is not a race win.
-                await Task.Delay(2_000);
+                // 1s grace: a kill-on-close would already have taken effect
+                // (the negative test polls to 5s for the death), so surviving
+                // 1s proves detach, not a race win.
+                await Task.Delay(1_000);
                 Assert.True(IsOurChildAlive(pid), $"child PID {pid} was terminated despite detach: true");
             }
             finally
