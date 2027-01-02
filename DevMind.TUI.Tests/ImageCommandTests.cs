@@ -62,7 +62,7 @@ namespace DevMind.TUI.Tests
             var result = await SlashCommand.Dispatch("/image notes.png", Context());
 
             Assert.True(result.IsError);
-            Assert.Equal("Cannot attach notes.png: not an image — its contents are not PNG, JPEG, GIF, WebP or BMP.",
+            Assert.Equal("Cannot attach notes.png: not an image or video — its contents are not PNG, JPEG, GIF, WebP, BMP, MP4, MOV, WebM or AVI.",
                 result.Message);
             Assert.Empty(_staged);
         }
@@ -184,6 +184,133 @@ namespace DevMind.TUI.Tests
 
             Assert.False(result.IsError, result.Message);
             Assert.Equal(3, _staged.Count);
+        }
+
+        // ── Video clips ───────────────────────────────────────────────────────
+
+        private static readonly byte[] Mp4Bytes =
+            { 0, 0, 0, 24, (byte)'f', (byte)'t', (byte)'y', (byte)'p', (byte)'i', (byte)'s', (byte)'o', (byte)'m' };
+
+        [Fact]
+        public async Task Image_Clip_StagesAsVideoWithOriginalPath()
+        {
+            string clip = Write("a.mp4", Mp4Bytes);
+            var videos = new List<(string DataUri, string Path)>();
+            var ctx = Context();
+            ctx.StagePendingVideo = (uri, path) => videos.Add((uri, path));
+
+            var result = await SlashCommand.Dispatch("/image a.mp4", ctx);
+
+            Assert.False(result.IsError, result.Message);
+            Assert.Contains("Video staged: a.mp4 (video/mp4,", result.Message);
+            var staged = Assert.Single(videos);
+            Assert.StartsWith("data:video/mp4;base64,", staged.DataUri);
+            Assert.Equal(clip, staged.Path);   // original path, never a session-folder copy
+            Assert.Empty(_staged);
+        }
+
+        [Fact]
+        public async Task Image_ClipOnServerWithoutVideo_IsRefused()
+        {
+            Write("a.mp4", Mp4Bytes);
+            var ctx = Context();
+            ctx.SupportsVideo = () => false;
+
+            var result = await SlashCommand.Dispatch("/image a.mp4", ctx);
+
+            Assert.True(result.IsError);
+            Assert.Contains("can't read video", result.Message);
+            Assert.Empty(_staged);
+        }
+
+        [Fact]
+        public async Task Image_Clip_WaitsForDetectionBeforeJudging()
+        {
+            // Detection "in flight": the capability flips to true only when the
+            // wait runs. Judging before the wait would refuse a capable server.
+            Write("a.mp4", Mp4Bytes);
+            bool detected = false;
+            var videos = new List<(string DataUri, string Path)>();
+            var ctx = Context();
+            ctx.SupportsVideo = () => detected;
+            ctx.WaitForVideoDetection = async () => { await Task.Delay(10); detected = true; };
+            ctx.StagePendingVideo = (uri, path) => videos.Add((uri, path));
+
+            var result = await SlashCommand.Dispatch("/image a.mp4", ctx);
+
+            Assert.False(result.IsError, result.Message);
+            Assert.Single(videos);
+        }
+
+        [Fact]
+        public async Task Image_Clip_WaitThenServerWithoutVideo_IsRefused()
+        {
+            Write("a.mp4", Mp4Bytes);
+            bool detected = false;
+            var ctx = Context();
+            ctx.SupportsVideo = () => detected;   // stays false after the wait
+            ctx.WaitForVideoDetection = async () => { await Task.Delay(10); detected = false; };
+
+            var result = await SlashCommand.Dispatch("/image a.mp4", ctx);
+
+            Assert.True(result.IsError);
+            Assert.Contains("can't read video", result.Message);
+            Assert.Empty(_staged);
+        }
+
+        [Fact]
+        public async Task Image_ImageAndPdf_NeverWaitForVideoDetection()
+        {
+            // The wait belongs to the video branch only: a PNG, a PDF and the
+            // usage error must all resolve without touching detection.
+            Write("shot.png", PngBytes);
+            Write("doc.pdf", MinimalPdf(1));
+            int waits = 0;
+            var ctx = Context();
+            ctx.WaitForVideoDetection = () => { waits++; return Task.CompletedTask; };
+
+            Assert.False((await SlashCommand.Dispatch("/image shot.png", ctx)).IsError);
+            Assert.False((await SlashCommand.Dispatch("/image doc.pdf 1", ctx)).IsError);
+            Assert.True((await SlashCommand.Dispatch("/image", ctx)).IsError);
+
+            Assert.Equal(0, waits);
+        }
+
+        [Fact]
+        public void ClipAttachNotes_AppendsOneLinePerStagedClip()
+        {
+            var clips = new List<DetectedImage>
+            {
+                new DetectedImage { FullPath = @"H:\clips\a.mp4", MimeType = "video/mp4" },
+                new DetectedImage { FullPath = @"H:\clips\b webm.webm", MimeType = "video/webm" },
+            };
+
+            string sent = ClipAttachNotes.AppendAttachedClipNotes("describe these", clips);
+
+            Assert.Equal(
+                "describe these\n" +
+                "[attached to this message: a.mp4 - no need to open it with view_image]\n" +
+                "[attached to this message: b webm.webm - no need to open it with view_image]",
+                sent);
+        }
+
+        [Fact]
+        public void ClipAttachNotes_NoClips_LeavesTheTextUntouched()
+        {
+            Assert.Equal("plain text",
+                ClipAttachNotes.AppendAttachedClipNotes("plain text", Array.Empty<DetectedImage>()));
+        }
+
+        [Fact]
+        public async Task Image_TextFileNamedMp4_IsRejectedByMagicBytes()
+        {
+            Write("fake.mp4", Encoding.ASCII.GetBytes("plain text pretending to be a clip"));
+
+            var result = await SlashCommand.Dispatch("/image fake.mp4", Context());
+
+            Assert.True(result.IsError);
+            Assert.Contains("not an image or video", result.Message);
+            Assert.Empty(_staged);
         }
 
         /// <summary>A minimal valid PDF (blank pages) with a correct xref table.</summary>

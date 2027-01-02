@@ -176,6 +176,26 @@ namespace DevMind
             return null;
         }
 
+        /// <summary>Whether a view_image block names a file that sniffs as a video
+        /// clip (header only, same checks as the executor's TryValidate) — the
+        /// R1 gate that decides whether the video-capability wait is worth paying.</summary>
+        private static bool ResponseBlockIsClip(ResponseBlock block, string workingDirectory)
+        {
+            if (string.IsNullOrWhiteSpace(block.FileName))
+                return false;
+            try
+            {
+                var res = FileReadTools.ResolvePath(block.FileName, workingDirectory);
+                return res.Path != null && System.IO.File.Exists(res.Path)
+                    && ImagePathScanner.TryValidate(FileReadTools.FileKey(res.Path), out DetectedImage image, out _)
+                    && ImagePathScanner.IsVideo(image.MimeType);
+            }
+            catch
+            {
+                return false; // an unresolvable path is the executor's error to report
+            }
+        }
+
         /// <summary>
         /// Processes one iteration of the agentic pipeline for the given LLM response.
         /// Must be called on the main thread (VS Dispatcher / JoinableTaskFactory).
@@ -234,6 +254,17 @@ namespace DevMind
             var executor = new AgenticExecutor(_agenticHost, _options);
             executor.SetCancellationToken(ct);
             executor.McpTools = McpTools;
+            // A view_image clip needs the capability resolved first; the manual-size
+            // path reads /props lazily, so wait (bounded, idempotent) before judging.
+            // Only when this response actually asks to view a clip — a hanging
+            // /props must not cost 5 s on every other iteration. The file is
+            // resolved exactly as the executor resolves it, and the header is
+            // sniffed the same way TryValidate sniffs it.
+            if (_llmClient is LlmClient llmClient
+                && outcome.Blocks.Any(b => b.Type == BlockType.ViewImage
+                    && ResponseBlockIsClip(b, _agenticHost.GetWorkingDirectory())))
+                await llmClient.WaitForVideoDetectionAsync(ct);
+            executor.SupportsVideo = () => _llmClient.SupportsVideo;
             if (Liveness is { } liveness)
                 executor.BlockExecuted = type => liveness.Tick($"tool call returned: {type}");
             int maxDepth = _options.AgenticLoopMaxDepth;

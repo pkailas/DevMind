@@ -43,6 +43,18 @@ namespace DevMind
     {
         public List<DetectedImage> Images { get; } = new List<DetectedImage>();
         public List<DetectedPdf> Pdfs { get; } = new List<DetectedPdf>();
+        /// <summary>Video clips that sniffed as real clips but exceed the 64 MB cap:
+        /// reported (not attached) so the host can say one line instead of silence.
+        /// Images over their cap keep the silent behaviour.</summary>
+        public List<RejectedVideo> RejectedVideos { get; } = new List<RejectedVideo>();
+    }
+
+    /// <summary>A clip that validated except for size.</summary>
+    public sealed class RejectedVideo
+    {
+        public string FullPath { get; set; }
+        /// <summary>TryValidate's reason, e.g. "the file is too large (300.0 MB; the limit is 64 MB)".</summary>
+        public string Reason { get; set; }
     }
 
     /// <summary>Finds attachable image (and, via <see cref="ScanAttachments"/>, PDF) paths in
@@ -52,8 +64,17 @@ namespace DevMind
         /// <summary>Same cap as /image (llama-server's own remote-image limit).</summary>
         public const int MaxImageBytes = 10 * 1024 * 1024;
 
+        /// <summary>Clip cap: a video part costs a flat token estimate regardless of size,
+        /// so the binding limit is memory / request size, not context. 64 MB.</summary>
+        public const int MaxVideoBytes = 64 * 1024 * 1024;
+
         private static readonly string[] ImageExtensions =
             { ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp" };
+
+        /// <summary>Clip extensions scanned by the passes; the magic bytes decide the
+        /// actual type (a text file renamed .mp4 never attaches).</summary>
+        private static readonly string[] VideoExtensions =
+            { ".mp4", ".mov", ".m4v", ".webm", ".mkv", ".avi" };
 
         // Punctuation that prose attaches to a trailing path ("see error.png?").
         private static readonly char[] TrailingPunctuation =
@@ -117,6 +138,7 @@ namespace DevMind
 
             // Appearance order matters — staged images reach the model in this order,
             // and users refer to them positionally ("the first screenshot").
+            results.RejectedVideos.AddRange(state.RejectedVideos);
             state.Found.Sort((a, b) => a.Pos.CompareTo(b.Pos));
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var found in state.Found)
@@ -157,6 +179,7 @@ namespace DevMind
             /// <summary>True where an accepted candidate (quotes included) consumed the text.</summary>
             public readonly bool[] Consumed;
             public readonly List<(int Pos, Hit Hit)> Found = new List<(int, Hit)>();
+            public readonly List<RejectedVideo> RejectedVideos = new List<RejectedVideo>();
             /// <summary>Full path → accepted hit, or null when it failed validation.</summary>
             private readonly Dictionary<string, Hit> _validated =
                 new Dictionary<string, Hit>(StringComparer.OrdinalIgnoreCase);
@@ -174,18 +197,39 @@ namespace DevMind
             public bool TryAccept(string candidate, out Hit hit)
             {
                 hit = null;
-                bool isImage = HasImageExtension(candidate);
-                if (!isImage && !(IncludePdfs && HasPdfExtension(candidate)))
+                bool isMedia = HasMediaExtension(candidate);
+                if (!isMedia && !(IncludePdfs && HasPdfExtension(candidate)))
                     return false;
                 string fullPath = Resolve(candidate, WorkingDirectory);
                 if (fullPath == null)
                     return false;
                 if (!_validated.TryGetValue(fullPath, out hit))
                 {
-                    hit = isImage ? ValidateImageHit(fullPath) : ValidatePdfHit(fullPath);
+                    if (isMedia && HasVideoExtension(candidate))
+                    {
+                        // ValidateMediaHit swallows the reason; a clip rejected only
+                        // for size is worth one line. Record it once per path.
+                        hit = TryValidate(fullPath, out DetectedImage media, out string why)
+                            ? new Hit { Image = media }
+                            : RecordOversizeVideo(fullPath, why);
+                    }
+                    else
+                    {
+                        hit = isMedia ? ValidateMediaHit(fullPath) : ValidatePdfHit(fullPath);
+                    }
                     _validated[fullPath] = hit;
                 }
                 return hit != null;
+            }
+
+            /// <summary>Null (no hit) when the rejection is a clip over the video cap,
+            /// recording it for the caller; any other rejection stays silent.</summary>
+            private Hit RecordOversizeVideo(string fullPath, string why)
+            {
+                if (why != null && why.StartsWith("the file is too large", StringComparison.Ordinal)
+                    && !RejectedVideos.Exists(r => string.Equals(r.FullPath, fullPath, StringComparison.OrdinalIgnoreCase)))
+                    RejectedVideos.Add(new RejectedVideo { FullPath = fullPath, Reason = why });
+                return null;
             }
 
             /// <summary>Records an accepted hit and blanks [start, endExclusive) for later passes.</summary>
@@ -376,6 +420,26 @@ namespace DevMind
             return false;
         }
 
+        private static bool HasVideoExtension(string candidate)
+        {
+            if (string.IsNullOrEmpty(candidate))
+                return false;
+            foreach (string ext in VideoExtensions)
+            {
+                if (candidate.EndsWith(ext, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+            return false;
+        }
+
+        private static bool HasMediaExtension(string candidate)
+            => HasImageExtension(candidate) || HasVideoExtension(candidate);
+
+        /// <summary>True for a sniffed video MIME type (<c>video/*</c>); clips and images
+        /// travel the same <see cref="DetectedImage"/> road, distinguished only by this.</summary>
+        public static bool IsVideo(string mimeType)
+            => mimeType != null && mimeType.StartsWith("video/", StringComparison.OrdinalIgnoreCase);
+
         private static bool HasPdfExtension(string candidate)
             => !string.IsNullOrEmpty(candidate) && candidate.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase);
 
@@ -394,8 +458,9 @@ namespace DevMind
             }
         }
 
-        /// <summary>Null unless the file is within the cap and sniffs as a real image.</summary>
-        private static Hit ValidateImageHit(string fullPath)
+        /// <summary>Null unless the file is within its cap (10 MB image / 64 MB video)
+        /// and sniffs as a real image or video.</summary>
+        private static Hit ValidateMediaHit(string fullPath)
             => TryValidate(fullPath, out DetectedImage image, out _) ? new Hit { Image = image } : null;
 
         /// <summary>Null unless the file is non-empty and starts with <c>%PDF-</c>. No size cap:
@@ -439,11 +504,6 @@ namespace DevMind
                     error = "the file is empty";
                     return false;
                 }
-                if (info.Length > MaxImageBytes)
-                {
-                    error = $"the file is too large ({info.Length / 1024.0 / 1024.0:F1} MB; the limit is {MaxImageBytes / 1024 / 1024} MB)";
-                    return false;
-                }
 
                 var header = new byte[12];
                 int read;
@@ -453,7 +513,15 @@ namespace DevMind
                 string mime = SniffMime(header, read);
                 if (mime == null)
                 {
-                    error = "not an image — its contents are not PNG, JPEG, GIF, WebP or BMP";
+                    error = "not an image or video — its contents are not PNG, JPEG, GIF, WebP, BMP, MP4, MOV, WebM or AVI";
+                    return false;
+                }
+                // The cap follows the sniffed type: a 20 MB MP4 is fine, a 20 MB PNG is not,
+                // and a text file renamed .mp4 is rejected by its contents above.
+                int cap = IsVideo(mime) ? MaxVideoBytes : MaxImageBytes;
+                if (info.Length > cap)
+                {
+                    error = $"the file is too large ({info.Length / 1024.0 / 1024.0:F1} MB; the limit is {cap / 1024 / 1024} MB)";
                     return false;
                 }
 
@@ -486,6 +554,43 @@ namespace DevMind
                 return "image/webp";
             if (length >= 2 && header[0] == 'B' && header[1] == 'M')
                 return "image/bmp";
+            if (length >= 12
+                && header[0] == 'R' && header[1] == 'I' && header[2] == 'F' && header[3] == 'F'
+                && header[8] == 'A' && header[9] == 'V' && header[10] == 'I' && header[11] == ' ')
+                return "video/x-msvideo";
+            if (length >= 4
+                && header[0] == 0x1A && header[1] == 0x45 && header[2] == 0xDF && header[3] == 0xA3)
+                return "video/webm";
+            if (length >= 12
+                && header[4] == 'f' && header[5] == 't' && header[6] == 'y' && header[7] == 'p')
+            {
+                string brand = System.Text.Encoding.ASCII.GetString(header, 8, 4);
+                switch (brand)
+                {
+                    // HEIF/AVIF image and M4A/M4B audio brands share the ftyp box;
+                    // they are not clips.
+                    case "heic":
+                    case "heix":
+                    case "mif1":
+                    case "msf1":
+                    case "avif":
+                    case "avis":
+                    case "hevc":
+                    case "hevx":
+                    case "heim":
+                    case "heis":
+                    case "hevm":
+                    case "hevs":
+                    case "M4A ":
+                    case "M4B ":
+                    case "crx ":
+                        return null;
+                    case "qt  ":
+                        return "video/quicktime";
+                    default:
+                        return "video/mp4";
+                }
+            }
             return null;
         }
     }

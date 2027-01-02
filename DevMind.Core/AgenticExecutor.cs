@@ -34,6 +34,14 @@ namespace DevMind
         /// </summary>
         public IMcpToolInvoker McpTools { get; set; }
 
+        /// <summary>Whether the model server can read video (LlmClient.SupportsVideo).
+        /// Null — the default — assumes supported, for hosts/tests that never detect;
+        /// LoopDriver sets it from the live client so a clip is refused before staging.</summary>
+        public Func<bool> SupportsVideo { get; set; }
+
+        /// <summary>At most this many clips are attached to one request by view_image.</summary>
+        public const int MaxViewVideosPerRequest = 2;
+
         // Repetition guard — tracks consecutive identical READ/GREP requests to break infinite loops
         private string _lastReadKey;
 
@@ -1449,10 +1457,25 @@ namespace DevMind
                         logLine = $"[VIEW_IMAGE ERROR] {full}: {why}";
                         text = $"[VIEW_IMAGE ERROR] {full}: {why}. Nothing was attached.";
                     }
+                    else if (ImagePathScanner.IsVideo(image.MimeType) && SupportsVideo != null && !SupportsVideo())
+                    {
+                        string full = FileReadTools.FileKey(res.Path);
+                        logLine = $"[VIEW_IMAGE ERROR] {full}: this model server can't read video";
+                        text = $"[VIEW_IMAGE ERROR] {full}: this model server can't read video; dm-beauty can. Nothing was attached.";
+                    }
+                    else if (ImagePathScanner.IsVideo(image.MimeType)
+                        && result.StagedImages.Count(s => s.DataUri.StartsWith("data:video/", StringComparison.OrdinalIgnoreCase)) >= MaxViewVideosPerRequest)
+                    {
+                        string full = FileReadTools.FileKey(res.Path);
+                        logLine = $"[VIEW_IMAGE ERROR] {full}: too many clips for one request";
+                        text = $"[VIEW_IMAGE ERROR] too many clips for one request — view the rest next. {MaxViewVideosPerRequest} " +
+                               $"clips are already attached to your next request; {full} was NOT attached.";
+                    }
                     else
                     {
                         result.StagedImages.Add((ImagePathScanner.BuildDataUri(image), image.FullPath, null));
-                        text = $"Image {System.IO.Path.GetFileName(image.FullPath)} ({image.MimeType}, " +
+                        string kind = ImagePathScanner.IsVideo(image.MimeType) ? "Video" : "Image";
+                        text = $"{kind} {System.IO.Path.GetFileName(image.FullPath)} ({image.MimeType}, " +
                                $"{image.SizeBytes / 1024.0:F0} KB) attached to your next request.";
                         logLine = $"[VIEW_IMAGE] {image.FullPath} ({image.MimeType}, {image.SizeBytes / 1024.0:F0} KB) — attached to the next request";
                     }

@@ -1793,13 +1793,47 @@ namespace DevMind
                         }
                     }
 
+                    // Oversize clips are reported, not silently dropped; the text
+                    // still goes out below. Images over their cap stay silent.
+                    foreach (var rejected in found.RejectedVideos)
+                        host.AppendOutputLocal(
+                            $"[not attached: {Path.GetFileName(rejected.FullPath)} - {rejected.Reason}]\n",
+                            OutputColor.Dim);
+
+                    var stagedClips = new List<DetectedImage>();
                     try
                     {
+                        bool videoChecked = false;
                         foreach (var img in found.Images)
                         {
-                            string dataUri = ImagePathScanner.BuildDataUri(img);
-                            llmClient.StagePendingImage(dataUri,
-                                imageStore.Save(dataUri, Path.GetFileName(img.FullPath)));
+                            if (ImagePathScanner.IsVideo(img.MimeType))
+                            {
+                                // Wait for the /props answer before deciding (the
+                                // send awaits detection too, but the echo must not
+                                // claim an attachment that will be dropped).
+                                if (!videoChecked)
+                                {
+                                    videoChecked = true;
+                                    await llmClient.WaitForVideoDetectionAsync(cts.Token);
+                                }
+                                if (!llmClient.SupportsVideo)
+                                {
+                                    host.AppendOutputLocal(
+                                        $"[not attached: {Path.GetFileName(img.FullPath)} - this model server can't read video; dm-beauty can]\n",
+                                        OutputColor.Dim);
+                                    continue;
+                                }
+                                // Clips are NOT copied to the session folder: the
+                                // original path is the recorded path (V5).
+                                llmClient.StagePendingImage(ImagePathScanner.BuildDataUri(img), img.FullPath);
+                                stagedClips.Add(img);
+                            }
+                            else
+                            {
+                                string dataUri = ImagePathScanner.BuildDataUri(img);
+                                llmClient.StagePendingImage(dataUri,
+                                    imageStore.Save(dataUri, Path.GetFileName(img.FullPath)));
+                            }
                             host.AppendOutputLocal(
                                 $"[attached: {Path.GetFileName(img.FullPath)} ({img.MimeType}, {img.SizeBytes / 1024.0:F0} KB)]\n",
                                 OutputColor.Dim);
@@ -1810,7 +1844,9 @@ namespace DevMind
                         // Never let attach detection kill the turn — the text still goes out.
                         host.AppendOutputLocal($"[auto-attach skipped: {ex.Message}]\n", OutputColor.Dim);
                     }
-                    return toSend;
+                    // Tell the model the clips ride this request, so it does not
+                    // re-open them with view_image and pay for them twice.
+                    return ClipAttachNotes.AppendAttachedClipNotes(toSend, stagedClips);
                 }
 
                 // ── Slash-command dispatch ──────────────────────────────────────
@@ -1906,6 +1942,12 @@ namespace DevMind
                         // travels with it into history (null if the save failed).
                         StagePendingImage = (dataUri, label) =>
                             llmClient.StagePendingImage(dataUri, imageStore.Save(dataUri, label)),
+                        // Clips are never copied to the session folder: the original
+                        // path is the recorded path (V5).
+                        StagePendingVideo = (dataUri, fullPath) =>
+                            llmClient.StagePendingImage(dataUri, fullPath),
+                        SupportsVideo = () => llmClient.SupportsVideo,
+                        WaitForVideoDetection = () => llmClient.WaitForVideoDetectionAsync(),
                         // /image <pdf>: a page also carries its source PDF and page number, so
                         // its placeholder names the PDF as well as the saved PNG.
                         StagePdfPage = (dataUri, label, pdfPath, page) =>

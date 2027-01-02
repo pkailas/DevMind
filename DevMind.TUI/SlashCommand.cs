@@ -273,6 +273,21 @@ namespace DevMind
         /// host's saved copy of the image (the file name, or "&lt;pdf name&gt; p&lt;N&gt;").</summary>
         public Action<string, string> StagePendingImage { get; set; }
 
+        /// <summary>Stages a video clip like <see cref="StagePendingImage"/>, but with the
+        /// clip's ORIGINAL path as its recorded path: clips are never copied to the
+        /// session image folder. (dataUri, fullPath). Null falls back to
+        /// <see cref="StagePendingImage"/> with the full path as the label.</summary>
+        public Action<string, string> StagePendingVideo { get; set; }
+
+        /// <summary>Whether the model server can read video (LlmClient.SupportsVideo).
+        /// Null = unknown, stage and let the send decide after detection.</summary>
+        public Func<bool> SupportsVideo { get; set; }
+
+        /// <summary>Waits for startup video-capability detection before a clip is
+        /// judged (LlmClient.WaitForVideoDetectionAsync). Null = decide on the
+        /// current SupportsVideo value.</summary>
+        public Func<Task> WaitForVideoDetection { get; set; }
+
         /// <summary>Stages a rendered PDF page like <see cref="StagePendingImage"/>, also recording
         /// its source: (dataUri, label, pdfPath, page). Null falls back to
         /// <see cref="StagePendingImage"/> (no source recorded).</summary>
@@ -590,7 +605,7 @@ namespace DevMind
                 }));
 
             RegisterCommand("/image",
-                "Attach an image or rasterized PDF pages to your next message (vision model + mmproj); p=N chunks N pages at a time",
+                "Attach an image, video clip or rasterized PDF pages to your next message (vision model + mmproj; clips need a video-capable server); p=N chunks N pages at a time",
                 "/image <path> [page|first-last|all|p=N]",
                 ImageHandler);
 
@@ -1039,23 +1054,24 @@ namespace DevMind
         static readonly Dictionary<string, int> _pdfCursors =
             new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
 
-        static Task<CommandResult> ImageHandler(string[] args, CommandContext ctx)
+        static async Task<CommandResult> ImageHandler(string[] args, CommandContext ctx)
         {
             if (ctx.StagePendingImage == null)
-                return Task.FromResult(new CommandResult
+                return new CommandResult
                 {
                     Message = "Image attach is not available in this host.",
                     IsError = true,
-                });
+                };
 
             if (args.Length == 0)
-                return Task.FromResult(new CommandResult
+                return new CommandResult
                 {
-                    Message = "Usage: /image <path> [page|first-last|all|p=N]  (PNG, JPG, JPEG, GIF, WEBP, BMP, or PDF — " +
+                    Message = "Usage: /image <path> [page|first-last|all|p=N]  (PNG, JPG, JPEG, GIF, WEBP, BMP, " +
+                              "MP4, MOV, M4V, WebM, MKV or AVI (video servers only), or PDF — " +
                               "PDFs attach rasterized pages, default page 1, as many as fit the context left; " +
                               "p=N attaches the next N unread pages each time you repeat the command)",
                     IsError = true,
-                });
+                };
 
             // Paths may contain spaces — recombine the whitespace-split args. A trailing
             // page spec ("3", "2-5", "all") selects PDF pages: try the full string as a
@@ -1076,11 +1092,11 @@ namespace DevMind
             }
 
             if (path == null)
-                return Task.FromResult(new CommandResult
+                return new CommandResult
                 {
                     Message = $"Image file not found: {raw}",
                     IsError = true,
-                });
+                };
 
             bool isPdf;
             try
@@ -1089,11 +1105,11 @@ namespace DevMind
             }
             catch (Exception ex)
             {
-                return Task.FromResult(new CommandResult
+                return new CommandResult
                 {
                     Message = $"Failed to read image: {ex.Message}",
                     IsError = true,
-                });
+                };
             }
 
             // ── PDF branch: rasterize the requested pages, stage each as an image ──
@@ -1116,11 +1132,11 @@ namespace DevMind
                         if (chunk == null)
                         {
                             _pdfCursors.Remove(path);
-                            return Task.FromResult(new CommandResult
+                            return new CommandResult
                             {
                                 Message = $"All {pageCount} pages of {Path.GetFileName(path)} have already been attached. " +
                                           "Cursor reset — run the command again to start over from page 1.",
-                            });
+                            };
                         }
                         (first, last) = chunk.Value;
                     }
@@ -1132,32 +1148,32 @@ namespace DevMind
                     // Fit check before rendering: the cursor is not advanced on a refusal.
                     string fitError = PdfFitError(ctx, Path.GetFileName(path), first, last, pageCount);
                     if (fitError != null)
-                        return Task.FromResult(new CommandResult { Message = fitError, IsError = true });
+                        return new CommandResult { Message = fitError, IsError = true };
 
                     render = PdfPageAttachments.Render(path, first, last);
                 }
                 catch (InvalidOperationException ex)
                 {
                     // Bad page spec / out of range — message already user-presentable.
-                    return Task.FromResult(new CommandResult { Message = ex.Message, IsError = true });
+                    return new CommandResult { Message = ex.Message, IsError = true };
                 }
                 catch (Exception ex)
                 {
-                    return Task.FromResult(PdfRasterizeFailed(ex.Message));
+                    return PdfRasterizeFailed(ex.Message);
                 }
 
                 switch (render.Failure)
                 {
                     case PdfRenderFailure.OutOfRange:
-                        return Task.FromResult(new CommandResult { Message = render.Message, IsError = true });
+                        return new CommandResult { Message = render.Message, IsError = true };
                     case PdfRenderFailure.Unreadable:
-                        return Task.FromResult(PdfRasterizeFailed(render.Message));
+                        return PdfRasterizeFailed(render.Message);
                     case PdfRenderFailure.PageTooLarge:
-                        return Task.FromResult(new CommandResult
+                        return new CommandResult
                         {
                             Message = $"A rasterized page is too large: {render.FailedPageBytes / (1024.0 * 1024.0):F1} MB (max 10 MB).",
                             IsError = true,
-                        });
+                        };
                 }
 
                 var pages = render.Pages;
@@ -1183,28 +1199,28 @@ namespace DevMind
                         ? " That was the final chunk — the cursor resets on the next run."
                         : $" Next run continues at page {last + 1}.";
                 }
-                return Task.FromResult(new CommandResult
+                return new CommandResult
                 {
                     Message = $"PDF {pageLabel} of {pages[0].PageCount} rasterized and staged: {Path.GetFileName(path)} " +
                               $"({pages.Count} image(s), {render.TotalBytes / 1024.0:F0} KB total). " +
                               "All staged images attach to your next message." + chunkHint,
-                });
+                };
             }
 
             if (pageSpec != null)
-                return Task.FromResult(new CommandResult
+                return new CommandResult
                 {
                     Message = "A page spec is only supported for PDF files.",
                     IsError = true,
-                });
+                };
 
             // Magic bytes give the MIME type; a text file renamed .png is refused here.
             if (!ImagePathScanner.TryValidate(path, out DetectedImage image, out string why))
-                return Task.FromResult(new CommandResult
+                return new CommandResult
                 {
                     Message = $"Cannot attach {Path.GetFileName(path)}: {why}.",
                     IsError = true,
-                });
+                };
 
             string dataUri;
             try
@@ -1213,20 +1229,44 @@ namespace DevMind
             }
             catch (Exception ex)
             {
-                return Task.FromResult(new CommandResult
+                return new CommandResult
                 {
                     Message = $"Failed to read image: {ex.Message}",
                     IsError = true,
-                });
+                };
+            }
+
+            if (ImagePathScanner.IsVideo(image.MimeType))
+            {
+                // Wait for the /props answer here only: before detection finishes
+                // the capability is unknown, not "no" — the auto-attach path does
+                // the same. Images and PDFs never pay this wait.
+                if (ctx.WaitForVideoDetection != null)
+                    await ctx.WaitForVideoDetection();
+                if (ctx.SupportsVideo != null && !ctx.SupportsVideo())
+                    return new CommandResult
+                    {
+                        Message = $"Cannot attach {Path.GetFileName(path)}: this model server can't read video; dm-beauty can.",
+                        IsError = true,
+                    };
+                if (ctx.StagePendingVideo != null)
+                    ctx.StagePendingVideo(dataUri, path);
+                else
+                    ctx.StagePendingImage(dataUri, path);
+                return new CommandResult
+                {
+                    Message = $"Video staged: {Path.GetFileName(path)} ({image.MimeType}, {image.SizeBytes / 1024.0:F0} KB). " +
+                              "It will be attached to your next message. Requires a model server with video support.",
+                };
             }
 
             ctx.StagePendingImage(dataUri, Path.GetFileName(path));
 
-            return Task.FromResult(new CommandResult
+            return new CommandResult
             {
                 Message = $"Image staged: {Path.GetFileName(path)} ({image.MimeType}, {image.SizeBytes / 1024.0:F0} KB). " +
                           "It will be attached to your next message. Requires a vision model with mmproj loaded.",
-            });
+            };
         }
 
         /// <summary>/image's message for a PDF PDFium cannot open or render.</summary>

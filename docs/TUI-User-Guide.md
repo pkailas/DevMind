@@ -103,9 +103,20 @@ Documents and images (requires a vision model + mmproj):
 
 | Command | Description |
 |---|---|
-| `/image <path> [page\|first-last\|all\|p=N]` | Attach an image — or rasterized PDF pages — to your next message; `p=N` chunks a document N pages at a time |
+| `/image <path> [page\|first-last\|all\|p=N]` | Attach an image, a video clip (MP4/MOV/M4V/WebM/MKV/AVI) or rasterized PDF pages to your next message; `p=N` chunks a document N pages at a time |
 | `/digest <path-to-pdf> [p=N]` | Chunk-summarize an entire PDF on a side conversation, then inject the digest into this session |
 | `/library [add\|replace\|list\|remove\|<question>]` | RAG over ingested documents (SQL Server 2025 vector store): add PDFs or .md/.txt/.docx files, or ask a question against the whole library |
+
+### Images and video
+
+Typing a path to an existing image or clip attaches it automatically (quoted or
+bare, spaces fine); `/image` does the same explicitly. Images are capped at
+10 MB, clips at 64 MB; the file's contents decide its type, so a text file
+renamed `.mp4` is refused. Clips need a model server that advertises video
+support (Basalt); on other servers a clip is not attached and the message text
+still goes out. Clips are sampled at 2 frames a second with no sound. By default
+a clip is released after the turn, leaving a placeholder that names its path so
+the model can open it again with `view_image`.
 
 Patching:
 

@@ -19,6 +19,11 @@ namespace DevMind
         /// <summary>Parsed tool calls from the last LLM response; null when no tool calls were made.</summary>
         List<ToolCallResult> LastToolCalls { get; }
 
+        /// <summary>True only when a /props body listed "video" under basalt.capabilities.
+        /// LlmClient is false until detection parses /props; doubles that never detect
+        /// keep the default (supported) so existing executor tests are unaffected.</summary>
+        bool SupportsVideo => true;
+
         /// <summary>Server-reported context window size (n_ctx). 0 until detected.</summary>
         int ServerContextSize { get; }
 

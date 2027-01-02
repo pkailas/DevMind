@@ -358,6 +358,96 @@ namespace DevMind
         /// </summary>
         public const int ImageTokenEstimatePerPart = 1024;
 
+        /// <summary>Flat prompt-token estimate per video_url part (V6). Measured on
+        /// Basalt: a 12 s clip costs ~3,300 tokens, capped at 256/s — 4,096 covers
+        /// clips up to ~16 s and errs high for shorter ones, same discipline as the
+        /// image estimate. Own constant: a clip's cost does not scale with its bytes.</summary>
+        public const int VideoTokenEstimatePerPart = 4096;
+
+        /// <summary>True only when a /props body listed "video" under
+        /// basalt.capabilities. False until detection has parsed a /props body
+        /// (undetected is NOT assumed capable — a clip is never sent on a guess).</summary>
+        public bool SupportsVideo { get; private set; }
+
+        /// <summary>Whether a /props body has been parsed yet, so a false
+        /// <see cref="SupportsVideo"/> means "server said no", not "not asked".</summary>
+        public bool VideoCapabilityKnown { get; private set; }
+
+        /// <summary>True when a content-part type carries media (image or video).</summary>
+        internal static bool IsMediaPart(string type)
+            => type == "image_url" || type == "video_url";
+
+        /// <summary>The content-part type for a data: URI's MIME type: video/* → video_url,
+        /// everything else image_url (as before).</summary>
+        internal static string MediaPartTypeForDataUri(string dataUri)
+        {
+            if (dataUri != null && dataUri.StartsWith("data:video/", StringComparison.OrdinalIgnoreCase))
+                return "video_url";
+            return "image_url";
+        }
+
+        /// <summary>Reads basalt.capabilities out of a /props body: true only when
+        /// "video" is listed. Absent / malformed shapes read as no capability.</summary>
+        internal static bool PropsSupportVideo(JObject props)
+        {
+            try
+            {
+                if (props?["basalt"]?["capabilities"] is JArray caps)
+                    return caps.Any(c => string.Equals(c?.ToString(), "video", StringComparison.OrdinalIgnoreCase));
+            }
+            catch { /* malformed capability shape — no video */ }
+            return false;
+        }
+
+        private void ApplyVideoCapability(JObject props)
+        {
+            VideoCapabilityKnown = true;
+            SupportsVideo = PropsSupportVideo(props);
+        }
+
+        /// <summary>Awaits the in-flight startup detection (same 5 s bound as the
+        /// first send) so a caller deciding whether to attach a clip acts on the
+        /// /props answer instead of guessing. No-op once detection has run.</summary>
+        public async Task WaitForVideoDetectionAsync(CancellationToken cancellationToken = default)
+        {
+            if (_contextDetectionTask != null && !_contextDetectionTask.IsCompleted)
+                await Task.WhenAny(_contextDetectionTask, Task.Delay(5000, cancellationToken)).ConfigureAwait(false);
+            if (!VideoCapabilityKnown)
+                await ProbeVideoCapabilityAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        /// <summary>Reads video capability from /props on demand — the manual-size
+        /// branch skips the startup probe, so the first clip decision fetches it
+        /// here instead. A failure leaves the capability unknown: this clip is
+        /// dropped with a line and the next clip asks again (the server may have been
+        /// restarting). Only clips ever get here, so nothing else pays for it.</summary>
+        private async Task ProbeVideoCapabilityAsync(CancellationToken cancellationToken)
+        {
+            if (VideoCapabilityKnown) return;
+            // Startup detection still running: it will resolve the capability
+            // itself — probing in parallel would race it (and duplicate /props).
+            if (_contextDetectionTask != null && !_contextDetectionTask.IsCompleted) return;
+            string serverRoot = _baseUrl.EndsWith("/v1", StringComparison.OrdinalIgnoreCase)
+                ? _baseUrl.Substring(0, _baseUrl.Length - 3)
+                : _baseUrl;
+            try
+            {
+                // Bounded like the detection wait: a /props that never answers
+                // must leave the capability unknown, not hang the send.
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                timeout.CancelAfter(TimeSpan.FromSeconds(5));
+                var response = await _httpClient.GetAsync(serverRoot + "/props", timeout.Token).ConfigureAwait(false);
+                if (response.IsSuccessStatusCode)
+                    ApplyVideoCapability(JObject.Parse(await response.Content.ReadAsStringAsync().ConfigureAwait(false)));
+                else if (response.StatusCode == System.Net.HttpStatusCode.NotFound)
+                    VideoCapabilityKnown = true; // no /props at all: a settled no
+            }
+            catch (Exception ex)
+            {
+                DevMindLog.Write($"[DevMind] Video-capability probe (/props) skipped ({ex.GetType().Name}: {ex.Message})");
+            }
+        }
+
         private const int MaxConversationTurns = 4;
 
         // MaxPromptTokens = hard limit for all history (leaves ResponseHeadroom for LLM output).
@@ -651,14 +741,19 @@ namespace DevMind
         /// <param name="pendingImageCount">Images that will join the message but are not staged yet.</param>
         public int? EstimateFreeContextTokens(string pendingText, int pendingImageCount)
         {
-            int staged;
+            // Staged clips cost the flat video estimate, staged images the image
+            // estimate; pendingImageCount is image-shaped (PDF pages / typed
+            // images), so it keeps the image price.
+            long stagedCost = 0;
             lock (_pendingImages)
-                staged = _pendingImages.Count;
+                foreach (var pending in _pendingImages)
+                    stagedCost += MediaPartTypeForDataUri(pending.DataUri) == "video_url"
+                        ? VideoTokenEstimatePerPart : ImageTokenEstimatePerPart;
 
             int ceiling = ServerContextSize > 0 ? ServerContextSize : _budget.HistoryHardLimit;
             int reserve = ServerContextSize > 0 ? ResponseHeadroomTokens : 0;
             long used = (long)EstimatePromptTotal() + EstimateTokens(pendingText)
-                        + (long)(staged + Math.Max(0, pendingImageCount)) * ImageTokenEstimatePerPart;
+                        + stagedCost + (long)Math.Max(0, pendingImageCount) * ImageTokenEstimatePerPart;
             long free = ceiling - reserve - used;
             return free < 0 ? 0 : (int)Math.Min(free, int.MaxValue);
         }
@@ -676,8 +771,11 @@ namespace DevMind
             {
                 foreach (var part in msg.ContentParts)
                 {
-                    if ((string)part["type"] == "image_url")
+                    string partType = (string)part["type"];
+                    if (partType == "image_url")
                         total += ImageTokenEstimatePerPart;
+                    else if (partType == "video_url")
+                        total += VideoTokenEstimatePerPart;
                 }
             }
             return total;
@@ -821,6 +919,8 @@ namespace DevMind
             // which is then a no-op.
             TryApplyManualContextSize();
             _serverModelId = null; // a new endpoint may serve another model
+            SupportsVideo = false; // undetected on the new endpoint — never guess
+            VideoCapabilityKnown = false;
             _contextDetectionTask = DetectContextSizeAsync();
         }
 
@@ -1033,7 +1133,14 @@ namespace DevMind
             // ServerType resolution above has already happened either way — that part is
             // needed whether or not the context size was overridden.
             if (TryApplyManualContextSize())
+            {
+                // The manual size skips the context probe. Video capability is
+                // read lazily by WaitForVideoDetectionAsync when a clip decision
+                // actually needs it — the auto-detect probe above usually has
+                // already fetched /props, and sessions that never send a clip
+                // pay no extra request.
                 return;
+            }
 
             if (_options.ShowDebugOutput)
                 _pendingDebugLog.Add($"\n[DEBUG] DetectContextSizeAsync() — auto-detecting context size (no manual override)\n");
@@ -1128,6 +1235,8 @@ namespace DevMind
         {
             ApplyModelNameHint(data?["model_path"]?.ToString() ?? data?["model_alias"]?.ToString());
             _serverModelId ??= data?["model_alias"]?.ToString();
+            if (data != null)
+                ApplyVideoCapability(data);
             return data?["default_generation_settings"]?["n_ctx"]?.Value<int>() ?? 0;
         }
 
@@ -1256,6 +1365,7 @@ namespace DevMind
                 if (!response.IsSuccessStatusCode) return null;
                 var content = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
                 var props = JObject.Parse(content);
+                ApplyVideoCapability(props);
                 string buildInfo = props["build_info"]?.Type == JTokenType.String ? (string)props["build_info"] : null;
                 if (IsStrataBuildInfo(buildInfo))
                 {
@@ -1285,6 +1395,8 @@ namespace DevMind
             if (!response.IsSuccessStatusCode) return 0;
             var content = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
             var data = JObject.Parse(content);
+            // A custom endpoint that mirrors /props carries the same basalt block.
+            ApplyVideoCapability(data);
             int? ctx = data?["n_ctx"]?.Value<int>();
             if (ctx.HasValue && ctx.Value > 0) return ctx.Value;
             ctx = data?["default_generation_settings"]?["n_ctx"]?.Value<int>();
@@ -1358,6 +1470,19 @@ namespace DevMind
             }
             _contextDetectionTask = null; // clear after first message; re-set on next Configure()
             if (awaitedDetection) ContextSizeDetected?.Invoke(); // refresh the meter without waiting for a response
+
+            // Resolve the video capability before the drain: the manual-size
+            // path skips the startup /props read, so fetch it on demand here —
+            // detection has just finished, so this is at most one /props fetch.
+            // The drop itself (and its announcement) happens at the drain,
+            // where a clip actually stops reaching the model. Read under the
+            // lock: the drain clears the list, and a concurrent
+            // StagePendingImage must not race this snapshot.
+            bool hasVideo = false;
+            lock (_pendingImages)
+                hasVideo = _pendingImages.Any(p => MediaPartTypeForDataUri(p.DataUri) == "video_url");
+            if (hasVideo && !VideoCapabilityKnown)
+                await ProbeVideoCapabilityAsync(cancellationToken).ConfigureAwait(false);
 
             // Flush buffered debug messages from Configure/DetectContextSize/ApplyHttpClientSettings.
             if (_pendingDebugLog.Count > 0)
@@ -1458,13 +1583,21 @@ namespace DevMind
                 var transient = new List<bool>(images.Count);
                 var pages = new List<int?>(images.Count);
                 var sources = new List<string>(images.Count);
+                int droppedClips = 0;
                 foreach (var image in images)
                 {
-                    parts.Add(new JObject
+                    string partType = MediaPartTypeForDataUri(image.DataUri);
+                    // A clip the server cannot read is dropped here — after the
+                    // detection await above — with its aligned sidecar entries, so
+                    // ImagePaths/TransientImages/Pages/Sources stay 1:1 with parts.
+                    if (partType == "video_url" && !SupportsVideo)
                     {
-                        ["type"] = "image_url",
-                        ["image_url"] = new JObject { ["url"] = image.DataUri }
-                    });
+                        droppedClips++;
+                        continue;
+                    }
+                    var part = new JObject { ["type"] = partType };
+                    part[partType] = new JObject { ["url"] = image.DataUri };
+                    parts.Add(part);
                     imagePaths.Add(image.SavedPath);
                     transient.Add(image.Transient);
                     pages.Add(image.Page);
@@ -1473,10 +1606,19 @@ namespace DevMind
                 // Flags only when some image is transient (pages only when some image is a PDF
                 // page, sources only when some image has a source PDF): a message of plain user
                 // image attachments keeps all three null, exactly as before view_image existed.
-                _conversationHistory.Add(new ChatMessage("user", userMessage, _currentTurn, null, null, parts, imagePaths,
-                    transient.Contains(true) ? transient : null,
-                    pages.Exists(p => p.HasValue) ? pages : null,
-                    sources.Exists(s => s != null) ? sources : null));
+                if (parts.Count > 1)
+                    _conversationHistory.Add(new ChatMessage("user", userMessage, _currentTurn, null, null, parts, imagePaths,
+                        transient.Contains(true) ? transient : null,
+                        pages.Exists(p => p.HasValue) ? pages : null,
+                        sources.Exists(s => s != null) ? sources : null));
+                else
+                    // Every staged item was a clip the server cannot read: text only.
+                    _conversationHistory.Add(new ChatMessage("user", userMessage, _currentTurn));
+                // Announce the drop at the drain: this is where a clip
+                // actually stops reaching the model (unknown capability after
+                // a failed probe counts as no video, and is said so here).
+                if (droppedClips > 0)
+                    onToken("\n[not attached: this model server can't read video — clips not attached; dm-beauty can]\n");
             }
             else
             {
@@ -5949,9 +6091,23 @@ namespace DevMind
         /// PNG, <c>{1}</c> the 1-based page number, <c>{2}</c> the source PDF's absolute path.</summary>
         internal const string ReleasedImageSourcePdfFormat = "[image removed from context — page {1} of {2}, saved at {0}; call view_image on the saved file, or read_pdf / view_image with pages=\"{1}\" on the PDF]";
 
-        /// <summary>The placeholder line for one released image: a user-attached PDF page names
-        /// its saved PNG and its source PDF; else its PDF page when known, else its saved copy,
-        /// else "not saved".</summary>
+        /// <summary>Placeholder for a released clip: clips are never copied to the
+        /// session folder, so the original path is the recorded path.</summary>
+        internal const string ReleasedVideoFormat = "[video removed from context - {0}; call view_image to see it again]";
+
+        internal const string ReleasedVideoNotSaved = "[video removed from context - not saved; call view_image to see it again]";
+
+        /// <summary>The placeholder line for one released media part: a video names its
+        /// original path; an image follows the image rules (user-attached PDF page
+        /// names its saved PNG and source PDF; else PDF page; else saved copy; else
+        /// "not saved").</summary>
+        private static string ReleasedMediaPlaceholder(string type, string path, int? page, string sourcePdf)
+        {
+            if (type == "video_url")
+                return path != null ? string.Format(System.Globalization.CultureInfo.InvariantCulture, ReleasedVideoFormat, path) : ReleasedVideoNotSaved;
+            return ReleasedImagePlaceholder(path, page, sourcePdf);
+        }
+
         private static string ReleasedImagePlaceholder(string path, int? page, string sourcePdf)
         {
             if (sourcePdf != null && page.HasValue)
@@ -5990,14 +6146,15 @@ namespace DevMind
             var text = new System.Text.StringBuilder(Content ?? string.Empty);
             foreach (var part in ContentParts)
             {
-                if ((string)part["type"] != "image_url")
+                string partType = (string)part["type"];
+                if (!LlmClient.IsMediaPart(partType))
                     continue;
                 string path = ImagePaths != null && imageCount < ImagePaths.Count
                     ? ImagePaths[imageCount]
                     : null;
                 if (text.Length > 0)
                     text.Append('\n');
-                text.Append(ReleasedImagePlaceholder(path, PageAt(imageCount), SourcePdfAt(imageCount)));
+                text.Append(ReleasedMediaPlaceholder(partType, path, PageAt(imageCount), SourcePdfAt(imageCount)));
                 imageCount++;
             }
             if (imageCount == 0)
@@ -6030,7 +6187,7 @@ namespace DevMind
                 string type = (string)part["type"];
                 if (type == "text")
                     continue;
-                if (type != "image_url")
+                if (!LlmClient.IsMediaPart(type))
                 {
                     keptParts.Add(part.DeepClone());
                     continue;
@@ -6050,7 +6207,7 @@ namespace DevMind
                 }
                 if (text.Length > 0)
                     text.Append('\n');
-                text.Append(ReleasedImagePlaceholder(path, page, sourcePdf));
+                text.Append(ReleasedMediaPlaceholder(type, path, page, sourcePdf));
                 releasedCount++;
             }
             if (releasedCount == 0)
