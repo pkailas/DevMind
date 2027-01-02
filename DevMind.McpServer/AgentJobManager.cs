@@ -1758,6 +1758,9 @@ namespace DevMind.McpServer
                     reasoning_carry_escalations = r?.ReasoningCarryEscalations ?? 0,
                     // H-85: replies cut off by the maxReplyTokens limit.
                     reply_length_cutoffs = r?.ReplyLengthCutoffs ?? 0,
+                    // H-87: pre-output retries used, replies lost mid-stream.
+                    request_retries = r?.RequestRetries ?? 0,
+                    replies_lost = r?.RepliesLost ?? 0,
                     error = job.Error,
                     backend = job.Backend,
                     slot = job.SlotIndex,

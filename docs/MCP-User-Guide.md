@@ -113,6 +113,17 @@ every shell command and exit code, build/test invocations and outcomes),
 iteration/elapsed counts, and the `build_verification` /`test_verification`
 blocks when enabled.
 
+The result also reports how resilient the run was: `request_retries` counts
+model requests that failed before any output arrived and were sent again
+(no response at all, or a 502/503/504; at most twice, after 1 s and 3 s).
+The client's own header timeout is not retried — a server that never sends
+headers ends the job with "model request timed out". `replies_lost` counts replies cut
+off mid-stream — the connection died, the stream ended with neither
+`[DONE]` nor a `finish_reason`, or a chunk carried a non-null top-level
+`error` (a server reporting a failure mid-stream, then `[DONE]`). A lost
+reply is thrown away entirely and the job carries on; three in a row end
+the turn with the error. Both sit next to `reply_length_cutoffs`.
+
 **Review the action journal and diffs like a junior developer's PR** before
 building on the changes. Trust the attached `build_verification` rather than
 re-running builds yourself.

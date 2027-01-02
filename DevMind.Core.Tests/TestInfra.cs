@@ -122,9 +122,58 @@ namespace DevMind.Core.Tests
         /// <summary>
         /// Test hook (H-85): when set, it is awaited after a GET probe's path is recorded
         /// and before the probe is answered, so a test can steer the job while its send
-        /// is still in the connection-health probe. Null = answer immediately.
+        /// is still in a context-detection probe. Null = answer immediately.
         /// </summary>
         public Func<Task>? BeforeGetResponse { get; set; }
+
+        /// <summary>
+        /// H-87: answer every request as HTTP/1.0 with no Connection header and
+        /// close the socket (Basalt's shape). SocketsHttpHandler must not reuse
+        /// such a connection; the K1 test asserts no request ever goes out on a
+        /// second use of one.
+        /// </summary>
+        public bool Http10CloseWithoutHeader { get; set; }
+
+        /// <summary>
+        /// H-87: number of accepted TCP connections (one accept per request in
+        /// this server, which closes after each answer). Read under lock.
+        /// </summary>
+        public int AcceptCount { get { lock (RequestBodies) return _acceptCount; } }
+        private int _acceptCount;
+
+        /// <summary>
+        /// H-87 (K1): answer HTTP/1.1 with a Content-Length and NO
+        /// <c>Connection: close</c>, and keep serving requests on the SAME
+        /// TcpClient. A client that reuses connections (a pooled
+        /// SocketsHttpHandler) therefore sends its second request on the
+        /// first connection — the shape under which a stale-pool bug is
+        /// observable. With <see cref="KeepAlive"/> off (the default) each
+        /// answer closes the socket, as before.
+        /// </summary>
+        public bool KeepAlive { get; set; }
+
+        /// <summary>
+        /// H-87: when set, the next chat POST holds its response headers for
+        /// this long (then answers normally). Used to trip the client's own
+        /// HttpClient header timeout, with no real wait beyond the delay
+        /// the test chooses (sub-second). One-shot.
+        /// </summary>
+        public TimeSpan? DelayNextChatHeaders { get; set; }
+
+        /// <summary>
+        /// H-87: when set, the next chat POST writes only its first SSE chunk
+        /// (or, for a failure status, nothing) and then closes the socket
+        /// without the rest of the body — the client sees the stream die
+        /// mid-reply (Content-Length larger than what arrived). One-shot.
+        /// </summary>
+        public bool DropNextChatResponse { get; set; }
+
+        /// <summary>
+        /// H-87: when set, the next chat POST is accepted and read, then the
+        /// socket is closed with NO response at all — the client sees a
+        /// transport failure before any headers. One-shot.
+        /// </summary>
+        public bool DropNextChatConnection { get; set; }
 
         /// <summary>
         /// Test hook (H-85): when set, it is awaited after the first SSE chunk of a chat
@@ -162,7 +211,11 @@ namespace DevMind.Core.Tests
             400 => "Bad Request",
             404 => "Not Found",
             413 => "Payload Too Large",
+            429 => "Too Many Requests",
             500 => "Internal Server Error",
+            502 => "Bad Gateway",
+            503 => "Service Unavailable",
+            504 => "Gateway Timeout",
             _   => "Error",
         };
 
@@ -250,7 +303,11 @@ namespace DevMind.Core.Tests
             while (!_cts.IsCancellationRequested)
             {
                 TcpClient tcp;
-                try { tcp = await _listener.AcceptTcpClientAsync(_cts.Token); }
+                try
+                {
+                    tcp = await _listener.AcceptTcpClientAsync(_cts.Token);
+                    lock (RequestBodies) _acceptCount++;
+                }
                 catch (OperationCanceledException) { return; }
                 catch (SocketException) { return; }
 
@@ -259,8 +316,12 @@ namespace DevMind.Core.Tests
                 using (tcp)
                 using (var stream = tcp.GetStream())
                 {
+                // H-87 (K1): with KeepAlive, serve requests in a loop on this
+                // one connection; otherwise one request then close, as before.
+                while (true)
+                {
                     var request = await ReadRequestAsync(stream);
-                    if (request == null) continue;
+                    if (request == null) break;
                     var (method, path, body, requestHeaders) = request.Value;
 
                     bool isEmbedding = method == "POST" && path.Contains("/embeddings");
@@ -280,6 +341,13 @@ namespace DevMind.Core.Tests
 
                     if (isChatPost && BeforeChatResponse != null)
                         await BeforeChatResponse().ConfigureAwait(false);
+
+                    // H-87: accept-and-close with no response at all.
+                    if (isChatPost && DropNextChatConnection)
+                    {
+                        DropNextChatConnection = false;
+                        break; // breaks the keep-alive loop — using(tcp) disposes
+                    }
 
                     byte[] payload;
                     string contentType;
@@ -323,12 +391,47 @@ namespace DevMind.Core.Tests
                         payload = Encoding.UTF8.GetBytes(json);
                         contentType = "application/json";
                     }
-                    string headers =
-                        $"HTTP/1.1 {status} {reason}\r\n" +
-                        $"Content-Type: {contentType}\r\n" +
-                        $"Content-Length: {payload.Length}\r\n" +
-                        "Connection: close\r\n\r\n";
+                    string headers = Http10CloseWithoutHeader
+                        ? $"HTTP/1.0 {status} {reason}\r\n" +
+                          $"Content-Type: {contentType}\r\n" +
+                          $"Content-Length: {payload.Length}\r\n\r\n"
+                        : KeepAlive
+                            // H-87 (K1): HTTP/1.1, Content-Length, no Connection
+                            // header at all — the socket stays open for the
+                            // next request on this connection.
+                            ? $"HTTP/1.1 {status} {reason}\r\n" +
+                              $"Content-Type: {contentType}\r\n" +
+                              $"Content-Length: {payload.Length}\r\n\r\n"
+                            : $"HTTP/1.1 {status} {reason}\r\n" +
+                              $"Content-Type: {contentType}\r\n" +
+                              $"Content-Length: {payload.Length}\r\n" +
+                              "Connection: close\r\n\r\n";
+                    bool heldHeaders = false;
+                    if (isChatPost && DelayNextChatHeaders.HasValue)
+                    {
+                        TimeSpan delay = DelayNextChatHeaders.Value;
+                        DelayNextChatHeaders = null;
+                        heldHeaders = true;
+                        await Task.Delay(delay).ConfigureAwait(false);
+                    }
                     await stream.WriteAsync(Encoding.ASCII.GetBytes(headers));
+                    // H-87: die mid-reply — write only the first chunk line, then
+                    // dispose with the rest of the body unsent (Content-Length
+                    // still promises the whole payload).
+                    if (isChatPost && DropNextChatResponse)
+                    {
+                        DropNextChatResponse = false;
+                        int firstNewline = Array.IndexOf(payload, (byte)'\n');
+                        if (firstNewline > 0)
+                        {
+                            await stream.WriteAsync(payload.AsMemory(0, firstNewline + 1));
+                            await stream.FlushAsync();
+                        }
+                        // The socket dies with the body unsent — never a
+                        // keep-alive connection, whatever KeepAlive says.
+                        break;
+                    }
+
                     if (isChatPost && AfterFirstChunk != null)
                     {
                         // Split the SSE payload at its first chunk boundary and hold the
@@ -356,6 +459,10 @@ namespace DevMind.Core.Tests
                         await stream.WriteAsync(payload);
                         await stream.FlushAsync();
                     }
+                    // A socket whose headers were held was abandoned by the
+                    // client (its own timeout) — never reuse it for the retry.
+                    if (!KeepAlive || heldHeaders) break;
+                }
                 }
                 }
                 catch (IOException) { /* client gone (H-85 cut) — keep accepting */ }

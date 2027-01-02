@@ -189,6 +189,12 @@ namespace DevMind
         /// <summary>H-85: true when three consecutive replies were cut off by the limit
         /// and the turn stopped as incomplete (reason "runaway_reply").</summary>
         public bool RunawayReplyStopped { get; set; }
+        /// <summary>H-87: pre-output retries used this turn (a failed POST re-sent
+        /// before any output arrived, 502/503/504 or no response at all).</summary>
+        public int RequestRetries { get; set; }
+        /// <summary>H-87: replies this turn lost mid-stream (the connection died or
+        /// the stream ended with neither [DONE] nor a finish_reason).</summary>
+        public int RepliesLost { get; set; }
     }
 
     /// <summary>
@@ -230,6 +236,27 @@ namespace DevMind
         /// <summary>H-85: seconds of transcript silence before a heartbeat line (reasoning
         /// or tool-call streaming). Injectable for tests; production default 30.</summary>
         internal int ReplyHeartbeatSeconds { get; set; } = 30;
+
+        /// <summary>H-87: the wait before a pre-output retry, forwarded to the
+        /// client's <see cref="LlmClient.RetryWaitAsync"/> seam. Injectable for
+        /// tests so a retry never sleeps; null restores the real delay.</summary>
+        internal Func<TimeSpan, CancellationToken, Task> RetryWaitForTest
+        {
+            set => _llmClient.RetryWaitAsync = value ?? ((delay, token) => Task.Delay(delay, token));
+        }
+
+        /// <summary>Test seam (visible via InternalsVisibleTo): forwarded to the
+        /// client's <see cref="LlmClient.HttpClientTimeoutOverrideForTest"/> so a
+        /// test can trip the client's own header timeout in sub-second time.
+        /// Set before <see cref="RunTurnAsync"/>; null = the options value.</summary>
+        internal TimeSpan? HttpClientTimeoutOverrideForTest
+        {
+            set
+            {
+                _llmClient.HttpClientTimeoutOverrideForTest = value;
+                _llmClient.ReapplyHttpClientSettingsForTest();
+            }
+        }
 
         /// <summary>UTC time the last turn finished — idle-expiry input for session owners.</summary>
         public DateTime LastActivityUtc { get; private set; } = DateTime.UtcNow;
@@ -433,6 +460,8 @@ namespace DevMind
             _cutoffCarry = new ReasoningCutoffCarry(
                 ReasoningCutoff.ResolveMarkers(_options.ReasoningCutoffMarkers), _options.CarryCutoffReasoning);
             var replyGuard = new ReplyLengthGuard(_options.MaxReplyTokens);
+            var lostGuard = new ConnectionLostGuard();
+            int requestRetries = 0;
             // A note built on the previous turn's last iteration was never sent; it stays there.
             _llmClient.SetNextRequestNote(null);
 
@@ -590,12 +619,24 @@ namespace DevMind
                     // Read now: ObserveTestRuns may switch thinking for the request after this one.
                     bool thinkingThisRequest = _options.ShowLlmThinking;
 
+                    // H-87: a pre-output retry becomes one transcript line and one
+                    // harness_note journal entry. Set before the send and cleared
+                    // in the turn finally. A lost reply is reported by the catch
+                    // below from the exception's Cause, once.
+                    _llmClient.RetryNotice = detail =>
+                    {
+                        requestRetries++;
+                        EmitToTurn("[LLM] " + detail + ".\n");
+                        _host.RecordHarnessNote(detail);
+                    };
+
+
                     try
                     {
-                        // The send stays INSIDE this try: the health probe at the top of
-                        // SendMessageAsync rethrows an OperationCanceledException before
-                        // its own try block, so awaiting it outside would let an override
-                        // steer landing during the probe escape and kill the whole job.
+                        // The send stays INSIDE this try: SendMessageAsync can be cancelled
+                        // in its preamble (context-detection wait) before its own try
+                        // block, so awaiting it outside would let an override steer
+                        // landing there escape and kill the whole job.
                         await _llmClient.SendMessageAsync(
                             currentPrompt,
                             forceToolChoiceRequired: forceToolChoiceRequired,
@@ -708,6 +749,36 @@ namespace DevMind
                         }
                         continue;
                     }
+                    catch (ReplyLostException ex)
+                    {
+                        // H-87: the reply was cut off mid-stream. The client stored
+                        // nothing and ran no tool call from it, exactly like an H-85
+                        // cut. The turn goes on with a harness note; three in a row
+                        // end the turn with the error. The depth limit is the
+                        // driver's (LoopDriver's depth_cap terminal, with its
+                        // auto-extension) — like the H-85 cut path, this catch has
+                        // no depth check of its own.
+                        if (runCts.Token.IsCancellationRequested)
+                        {
+                            result.Cancelled = true;
+                            break;
+                        }
+                        if (streamDataSeen && _llmClient.LiveGeneratedTokens > 0)
+                            tokenUsage.Add(new RequestUsage { Completion = _llmClient.LiveGeneratedTokens });
+                        bool stop = lostGuard.ObserveLoss();
+                        EmitToTurn(ConnectionLostGuard.TranscriptLine(
+                            ex.Cause, lostGuard.ConsecutiveLosses) + "\n");
+                        _host.RecordHarnessNote(ConnectionLostGuard.Detail(
+                            ex.Cause, lostGuard.ConsecutiveLosses));
+                        if (stop)
+                        {
+                            result.Error = ex.Message;
+                            EmitToTurn($"\n[HEADLESS ERROR] {ex.Message}\n");
+                            break;
+                        }
+                        currentPrompt = ConnectionLostGuard.Note();
+                        continue;
+                    }
                     catch (Exception ex)
                     {
                         result.Error = ex.Message;
@@ -720,8 +791,10 @@ namespace DevMind
                             _currentReplyWatch = null;
                     }
 
-                    // A reply that completed resets the H-85 consecutive-cut count.
+                    // A reply that completed resets the H-85 consecutive-cut count
+                    // and the H-87 consecutive-lost count.
                     replyGuard.ObserveComplete();
+                    lostGuard.ObserveComplete();
 
                     lastResponse = responseBuffer.ToString();
                     {
@@ -820,6 +893,7 @@ namespace DevMind
                 _host.Liveness = null;
                 _driver.Liveness = null;
                 _llmClient.StreamDataReceived = null;
+                _llmClient.RetryNotice = null;
                 LastActivityUtc = DateTime.UtcNow;
                 effectiveMaxDepth = _options.AgenticLoopMaxDepth;
                 _options.AgenticLoopMaxDepth = turnStartMaxDepth;
@@ -859,6 +933,11 @@ namespace DevMind
             // H-85: published once here, on every exit path — including the runaway
             // stop, which breaks out of the loop but still reaches this line.
             result.ReplyLengthCutoffs = replyGuard.Cutoffs;
+            // H-87: published once here, on every exit path — including the
+            // three-lost-in-a-row stop, which breaks out of the loop but still
+            // reaches this line.
+            result.RequestRetries = requestRetries;
+            result.RepliesLost = lostGuard.Losses;
             // HitDepthCap means the loop stopped BECAUSE of the cap (LoopDriver's
             // depth-cap terminal), not that the counter happened to reach it. Field
             // lesson: a run that finished with a clean task_done ON the cap boundary

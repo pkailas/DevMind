@@ -1958,11 +1958,25 @@ Status values: **open**, **parked** (acknowledged, not scheduled), **fixed** (co
 - **First seen:** 2027-01-01 - job-199 (Muse Glimmer 1.5 on Basalt, 55 iterations in, 243 s).
 - **Symptom:** "[HEADLESS ERROR] An error occurred while sending the request." and state `failed`. The three other jobs on the same
   server carried on. Why the connection failed is not known. `devmind_task_continue` (job-206) finished the work without trouble.
-- **Cause:** `HeadlessSession.RunTurnAsync` breaks out of the loop on any exception from the send; nothing retries.
-- **Proposed fix:** retry a request that failed before any output arrived (a short wait, then up to two more tries), and journal each
-  retry. Leave a server's own refusal (4xx) as it is. Decide what to do when the connection drops in the middle of a reply.
-  A request timeout ("model request timed out", since H-85) ends the job in the same way and belongs to this item.
-- **Status:** open (Paul, 2027-01-01) - after H-85.
+- **Cause (proven by probe, 2027-01-02):** not "no retry" alone. `LlmClient.SendMessageAsync` called `EnsureConnectionHealthAsync`
+  (GET /health) right before the chat POST, on the same `HttpClient`. Basalt answers HTTP/1.0 and closes the socket without a
+  `Connection: close` header; `SocketsHttpHandler` still pooled that closing connection, and the POST that followed at once could
+  go out on it — `HttpRequestException` wrapping `HttpIOException` "The response ended prematurely (ResponseEnded)". Measured:
+  GET /health then POST, pooled — 1 of 250 failed on loopback, 44 of 250 over the LAN; POST only — 0 of 250; a
+  `Connection: close` request header — still 119 of 600; `PooledConnectionLifetime = TimeSpan.Zero` (never reuse) — 0 of 1000 on
+  both. Real jobs that died of it: job-199 and job-219.
+- **Fix:** `PooledConnectionLifetime = TimeSpan.Zero` in `CreateHttpClient` (never reuse a connection) and the health probe
+  deleted with it — it existed only to detect a stale pooled connection. As a safety net, `PostWithOverflowRecoveryAsync`
+  now retries a failure before any output arrived (no response at all, or 502/503/504) after 1 s, then 3 s — at most
+  two retries, on a counter separate from overflow recovery. The client's own header timeout is not retried: a server
+  that never sends headers ends the job with "model request timed out" rather than hiding a stuck server behind three
+  10-minute waits. A reply cut off mid-stream
+  (socket died, the stream ended with neither `[DONE]` nor a `finish_reason`, or a chunk carried a non-null top-level
+  `error` — Basalt reports every failure after the headers as a `data: {"error":{...}}` event followed by `[DONE]`)
+  is thrown away completely — nothing stored, no tool call runs — and the job carries on with a harness note; three in a
+  row end the turn. Retries used up fail as before, with the innermost error message in `result.Error`. Results carry
+  `request_retries` and `replies_lost` next to `reply_length_cutoffs`.
+- **Status:** fixed 2027-01-02 (not yet deployed).
 
 ### H-88 - Push-model server that never publishes is reported as a clean file
 - **First seen:** 2027-01-01 - pinned by `SilentPushServer_TimeoutIsPinnedAsNoIssuesReported_KnownWeaknessH88` (LanguageServerHostStartTests, `publishDiagnostics: false` fake).

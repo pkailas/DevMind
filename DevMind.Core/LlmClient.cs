@@ -132,6 +132,27 @@ namespace DevMind
         public Action StreamDataReceived { get; set; }
 
         /// <summary>
+        /// H-87: invoked once per pre-output retry of a chat POST, with the detail
+        /// string (cause, attempt, wait) — the headless loop turns it into one
+        /// <c>[LLM]</c> transcript line and one harness_note journal entry. Null
+        /// (the default for non-headless callers) falls back to an <c>onToken</c>
+        /// line, so the retry is visible there too. Cleared by the headless loop
+        /// when the turn ends, like <see cref="StreamDataReceived"/>.
+        /// </summary>
+        public Action<string> RetryNotice { get; set; }
+
+
+
+        /// <summary>
+        /// H-87: the wait before a pre-output retry. Defaults to <see cref="Task.Delay(TimeSpan, CancellationToken)"/>;
+        /// a test seam (visible via InternalsVisibleTo) so retry tests record the
+        /// delays instead of sleeping. The cancellation token is the send's, so a
+        /// job cancel or an override steer ends the wait at once.
+        /// </summary>
+        internal Func<TimeSpan, CancellationToken, Task> RetryWaitAsync { get; set; }
+            = (delay, token) => Task.Delay(delay, token);
+
+        /// <summary>
         /// External MCP servers whose tools are advertised alongside the static catalogue
         /// (only servers already started; see <see cref="McpClientManager.GetExposedTools"/>).
         /// Null — the default — means none. Property-injected like <see cref="StreamDataReceived"/>;
@@ -690,8 +711,8 @@ namespace DevMind
         public LlmClient(ILlmOptions options)
         {
             _options = options;
-            // Keep idle TCP connections alive for 10 minutes (see CreateHttpClient) so a long
-            // (60-170s) inference call does not lose its pooled connection mid-request.
+            // Every request opens a fresh TCP connection (see CreateHttpClient): a pooled
+            // one must never be reused, so no idle-keepalive concern applies here.
             _httpClient = CreateHttpClient();
             _conversationHistory = new List<ChatMessage>
             {
@@ -870,11 +891,25 @@ namespace DevMind
         }
 
         /// <summary>
-        /// Applies endpoint-specific settings (timeout, headers) to the given HttpClient.
+        /// Test seam (visible via InternalsVisibleTo): overrides the
+        /// <see cref="HttpClient.Timeout"/> derived from
+        /// <see cref="ILlmOptions.RequestTimeoutMinutes"/> (whole minutes only),
+        /// so a test can trip the client's own header timeout in sub-second
+        /// time. Null = the options value. Set before <see cref="Configure"/>.
         /// </summary>
+        internal TimeSpan? HttpClientTimeoutOverrideForTest { get; set; }
+
+        /// <summary>Re-applies <see cref="ApplyHttpClientSettings"/> to the live
+        /// client — test seam, so <see cref="HttpClientTimeoutOverrideForTest"/>
+        /// set after <see cref="Configure"/> takes effect. Visible via
+        /// InternalsVisibleTo.</summary>
+        internal void ReapplyHttpClientSettingsForTest()
+            => ApplyHttpClientSettings(_httpClient);
+
         private void ApplyHttpClientSettings(HttpClient client)
         {
-            client.Timeout = TimeSpan.FromMinutes(_options.RequestTimeoutMinutes);
+            client.Timeout = HttpClientTimeoutOverrideForTest
+                ?? TimeSpan.FromMinutes(_options.RequestTimeoutMinutes);
             client.DefaultRequestHeaders.Clear();
             client.DefaultRequestHeaders.Add("Accept", "text/event-stream");
             Debug.WriteLine($"[DevMind TRACE] ApplyHttpClientSettings — _apiKey is {(_apiKey == null ? "null" : _apiKey.Length == 0 ? "empty" : $"set (length={_apiKey.Length})")}");
@@ -895,7 +930,7 @@ namespace DevMind
         /// is running a headless job. No-op otherwise.
         /// <para>
         /// Per request, NOT on <c>HttpClient.DefaultRequestHeaders</c>: the HttpClient is shared
-        /// by every request the client sends (and is recreated by health-probe recovery), while
+        /// by every request the client sends (and is recreated by <see cref="Configure"/>), while
         /// the job id changes under a long-lived client — devmind_task_continue reuses a session,
         /// and from that turn on its requests must carry the continuation's id. Stamping at send
         /// time is what makes that true. It also leaves the health/models/props probes
@@ -926,7 +961,7 @@ namespace DevMind
 
         /// <summary>
         /// Disposes the current HttpClient and creates a fresh one with the same settings.
-        /// Called when a health check detects a stale TCP connection.
+        /// Called on <see cref="Configure"/> (a new endpoint may need new settings).
         /// </summary>
         private void RecreateHttpClient()
         {
@@ -937,65 +972,33 @@ namespace DevMind
         }
 
         /// <summary>
-        /// Creates an <see cref="HttpClient"/> backed by a <see cref="SocketsHttpHandler"/>
-        /// tuned for long LLM inference. <see cref="SocketsHttpHandler.PooledConnectionIdleTimeout"/>
-        /// keeps an idle connection in the pool for 10 minutes so a long (60-170s) request does
-        /// not race the pool reclaiming its connection — the net10 replacement for the old net48
-        /// <c>ServicePointManager.MaxServicePointIdleTime = 600_000</c>, which no longer affects
-        /// HttpClient. <see cref="SocketsHttpHandler.PooledConnectionLifetime"/> caps total reuse
-        /// at 30 minutes (well beyond any single request, so it never interrupts one) to rotate
-        /// connections periodically. Endpoint-specific settings (timeout, headers, auth) are still
-        /// applied by <see cref="ApplyHttpClientSettings"/> after creation.
+        /// Creates an <see cref="HttpClient"/> backed by a <see cref="SocketsHttpHandler"/>.
+        /// <see cref="SocketsHttpHandler.PooledConnectionLifetime"/> is
+        /// <see cref="TimeSpan.Zero"/>, so a connection is NEVER reused: every request opens a
+        /// fresh TCP connection. This is the fix for the H-87 failures (job-199, job-219):
+        /// Basalt answers HTTP/1.0 and closes the socket without a <c>Connection: close</c>
+        /// header, so <see cref="SocketsHttpHandler"/> still pooled the closing connection and
+        /// the chat POST that followed a probe could go out on it —
+        /// <see cref="HttpRequestException"/> wrapping <see cref="HttpIOException"/>
+        /// "The response ended prematurely (ResponseEnded)". Measured by probe on 2027-01-02:
+        /// GET /health then POST, pooled — 1 of 250 failed on loopback, 44 of 250 over the
+        /// LAN; POST only — 0 of 250; a <c>Connection: close</c> request header — still 119 of
+        /// 600; <c>PooledConnectionLifetime = TimeSpan.Zero</c> — 0 of 1000 on both. The
+        /// health probe that once guarded against a stale pooled connection existed only
+        /// for that pooling, and is gone with it. Endpoint-specific settings (timeout,
+        /// headers, auth) are still applied by <see cref="ApplyHttpClientSettings"/> after
+        /// creation.
         /// </summary>
         private HttpClient CreateHttpClient()
         {
             var handler = new SocketsHttpHandler
             {
-                PooledConnectionIdleTimeout = TimeSpan.FromMinutes(10),
-                PooledConnectionLifetime = TimeSpan.FromMinutes(30),
+                PooledConnectionLifetime = TimeSpan.Zero,
             };
             return new HttpClient(handler)
             {
                 Timeout = TimeSpan.FromMinutes(_options.RequestTimeoutMinutes),
             };
-        }
-
-        /// <summary>
-        /// Sends a lightweight GET to /health (or /v1/models as fallback) with a 3-second timeout.
-        /// If the probe fails, the HttpClient is disposed and recreated with a fresh SocketsHttpHandler
-        /// so the subsequent chat request goes over a live TCP connection.
-        /// </summary>
-        private async Task EnsureConnectionHealthAsync(CancellationToken cancellationToken)
-        {
-            string serverRoot = _baseUrl.EndsWith("/v1", StringComparison.OrdinalIgnoreCase)
-                ? _baseUrl.Substring(0, _baseUrl.Length - 3)
-                : _baseUrl;
-
-            string[] probeUrls = { serverRoot + "/health", _baseUrl + "/models" };
-
-            using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            cts.CancelAfter(TimeSpan.FromSeconds(3));
-
-            foreach (string probeUrl in probeUrls)
-            {
-                try
-                {
-                    using var probe = await _httpClient.GetAsync(probeUrl, cts.Token).ConfigureAwait(false);
-                    // Any HTTP response (even 404) means the TCP connection is alive.
-                    return;
-                }
-                catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-                {
-                    // 3-second probe timed out — stale connection; try next probe URL.
-                }
-                catch (HttpRequestException)
-                {
-                    // Network-level failure — stale connection; try next probe URL.
-                }
-            }
-
-            // All probes failed — recreate the HttpClient with a fresh connection pool.
-            RecreateHttpClient();
         }
 
         /// <summary>
@@ -1604,12 +1607,10 @@ namespace DevMind
                 onToken($"\n[CONTEXT] Working: {workingUsed:N0} / {workingLimit:N0} ({workingPct}%) | Response headroom: {headroomLimit:N0} reserved\n");
             }
 
-            // Health check — probe the server with a cheap GET before committing the
-            // full chat payload. If the probe times out or fails, RecreateHttpClient()
-            // swaps in a fresh connection pool so the chat request goes over a live TCP connection.
-            await EnsureConnectionHealthAsync(cancellationToken).ConfigureAwait(false);
-
-           string modelName = _options.ModelName;
+            // No connection-health probe here: with PooledConnectionLifetime =
+            // TimeSpan.Zero every POST opens a fresh TCP connection, so there is no
+            // stale pooled connection for a probe to guard against (H-87).
+            string modelName = _options.ModelName;
 
             string url = _baseUrl + "/chat/completions";
 
@@ -1655,6 +1656,13 @@ namespace DevMind
                 // we are mid-reasoning so we can re-synthesize <think>…</think> boundaries
                 // for ThinkFilter and the live token counter (see ParseReasoningDelta).
                 bool inReasoning = false;
+                // H-87: a reply that ends with neither [DONE] nor a finish_reason was
+                // cut off mid-stream, not finished — it must be discarded, not stored.
+                bool sawDone = false;
+                bool sawFinishReason = false;
+                // H-87: set when a chunk carries a non-null top-level "error"
+                // (Basalt's failure-after-headers shape, followed by [DONE]).
+                string lostCause = null;
 
                 // Reset live running usage for this response — updated per-chunk from
                 // usage.completion_tokens / usage.prompt_tokens (see ParseLiveUsage).
@@ -1691,6 +1699,8 @@ namespace DevMind
                 // Per-index metadata (id, name) — captured from the first chunk for each index
                 var toolCallMeta = new Dictionary<int, JObject>();
 
+                try
+                {
                 while (true)
                 {
                     Task<string> readTask = reader.ReadLineAsync();
@@ -1744,9 +1754,24 @@ namespace DevMind
                     string data = line.Substring(6).Trim();
 
                     if (data == "[DONE]")
+                    {
+                        sawDone = true;
                         break;
+                    }
+
+                    // H-87: Basalt reports every failure after the headers as a
+                    // data chunk with a non-null top-level "error", then [DONE]
+                    // — without this, the half-written reply would be stored
+                    // (and a half-written tool call run). Stop reading; the lost
+                    // check below discards it.
+                    if (TryGetServerError(data, out string serverError))
+                    {
+                        lostCause = "server error: " + serverError;
+                        break;
+                    }
 
                     lastDataLine = data;
+                    if (HasFinishReason(data)) sawFinishReason = true;
                     StreamDataReceived?.Invoke();
 
                     // Live running usage — llama-server attaches an incrementing usage object
@@ -1810,6 +1835,32 @@ namespace DevMind
                         if (inReasoning) { inReasoning = false; onToken("</think>"); }
                         onToolCallStart?.Invoke();
                     }
+                }
+                }
+                catch (IOException ex) when (!cancellationToken.IsCancellationRequested)
+                {
+                    // H-87: the socket died mid-reply. The partial reply is
+                    // discarded — nothing below this point runs, so no assistant
+                    // message is stored and no tool call from it executes. The
+                    // headless loop writes the transcript line and journal
+                    // entry from the exception's Cause, once.
+                    throw new ReplyLostException(
+                        "Connection lost during the reply: the stream died mid-reply (" + ex.Message + ")",
+                        "stream died mid-reply: " + ex.Message, ex);
+                }
+
+                // H-87: a server error event, or EOF without a terminal marker,
+                // is a lost reply, not a complete one. A server that closes
+                // after a finish_reason (no [DONE]) is legitimate and passes on
+                // sawFinishReason; a server that sends [DONE] without a
+                // finish_reason passes on sawDone. Only a stream with neither
+                // (or with a server error) was cut off.
+                if (lostCause != null || (!sawDone && !sawFinishReason))
+                {
+                    if (lostCause == null)
+                        lostCause = "stream ended without [DONE] or a finish_reason";
+                    throw new ReplyLostException(
+                        "Connection lost during the reply: " + lostCause, lostCause);
                 }
 
                 // Build accumulated tool calls from streamed deltas
@@ -2173,10 +2224,10 @@ namespace DevMind
         /// consecutive user turns on the wire.
         /// </para>
         /// <para>
-        /// No second connection-health probe before the retry. The rejection arrives with
-        /// <c>Connection: close</c>, and SocketsHttpHandler retires that pooled connection on
-        /// seeing it, so the retry opens a fresh one by itself; a probe would add a round trip
-        /// to a path already in trouble to re-establish something the pool has handled. The
+        /// No connection-health probe before the retry — there is none any more (H-87).
+        /// The rejection arrives with <c>Connection: close</c>, and every request opens a
+        /// fresh connection (<c>PooledConnectionLifetime = TimeSpan.Zero</c>), so the retry
+        /// opens a fresh one by itself. The
         /// integration tests run a real HttpClient against a server that closes the connection
         /// on the rejection, so this is measured rather than assumed.
         /// </para>
@@ -2196,38 +2247,88 @@ namespace DevMind
             // is no path that leaves the loop without either a response or an exception.
             for (int attempt = 0; ; attempt++)
             {
-                // After every compaction/eviction pass, and immediately before the request is
-                // serialized: whatever those passes dropped, the request carries the current
-                // scratchpad (AppendScratchpadCopyIfNeeded).
+                // H-87: the pre-output retry safety net. A failure before any output
+                // arrived — no response at all, or a 502/503/504 — re-sends the same
+                // request after a wait, at most RequestRetryPolicy.MaxRetries times.
+                // Its counter is separate from the overflow attempt counter above:
+                // one send can recover from an overflow AND use retries. The wait
+                // uses the send's token, so a job cancel or an override steer ends
+                // it at once, exactly as during a request.
+                // After every compaction/eviction pass, and immediately before the
+                // request is serialized: whatever those passes dropped, the request
+                // carries the current scratchpad (AppendScratchpadCopyIfNeeded).
+                // Once per overflow attempt, ABOVE the pre-output retry loop —
+                // inside it, every retry of a large new message would append
+                // another copy to history.
                 AppendScratchpadCopyIfNeeded();
 
-                // The H-71 note is on the wire for this request and nowhere else: inserted
-                // beside the scratchpad, and out of history again as soon as the payload is
-                // built, so no compaction pass and no later request ever sees it.
-                InsertHarnessNoteMessage(harnessNote);
-                string requestJson;
-                try
+                HttpResponseMessage response = null;
+                for (int retry = 0; ; retry++)
                 {
-                    requestJson = BuildRequestJson(modelName, forceToolChoiceRequired, maxTokens);
+                    // The H-71 note is on the wire for this request and nowhere else: inserted
+                    // beside the scratchpad, and out of history again as soon as the payload is
+                    // built, so no compaction pass and no later request ever sees it. Re-inserted
+                    // per retry attempt, so it is on the wire exactly once per attempt.
+                    InsertHarnessNoteMessage(harnessNote);
+                    string requestJson;
+                    try
+                    {
+                        requestJson = BuildRequestJson(modelName, forceToolChoiceRequired, maxTokens);
+                    }
+                    finally
+                    {
+                        RemoveHarnessNoteMessage();
+                    }
+
+                    var request = new HttpRequestMessage(HttpMethod.Post, url)
+                    {
+                        Content = new StringContent(requestJson, Encoding.UTF8, "application/json")
+                    };
+                    // Stamped inside the loop, so the overflow-recovery retry and every
+                    // H-87 retry carry it too.
+                    ApplyJobIdHeader(request);
+
+                    System.Diagnostics.Debug.WriteLine($"[DevMind TRACE] About to POST to {url} — requestJson length={requestJson.Length}");
+
+                    try
+                    {
+                        response = await _httpClient.SendAsync(
+                            request,
+                            HttpCompletionOption.ResponseHeadersRead,
+                            cancellationToken).ConfigureAwait(false);
+                    }
+                    catch (Exception ex) when (RequestRetryPolicy.IsRetriableException(ex, cancellationToken))
+                    {
+                        if (retry >= RequestRetryPolicy.MaxRetries)
+                        {
+                            // The bare HttpRequestException message names no cause;
+                            // include the innermost error (the socket failure under
+                            // it), unless it says the same thing as the wrapper.
+                            throw new HttpRequestException(
+                                "LLM request failed after " + (retry + 1) + " attempts: "
+                                + InnermostDescription(ex),
+                                ex);
+                        }
+                        await RetryThenWaitAsync(retry, InnermostDescription(ex),
+                            onToken, cancellationToken).ConfigureAwait(false);
+                        continue;
+                    }
+
+                    // A transient gateway status: re-send — unless the retries are
+                    // used up, in which case the response goes back exactly as
+                    // before and the caller builds its usual status error from it.
+                    // No body read before Dispose: there is no cancellation token
+                    // on the read and nothing consumes the body.
+                    if (RequestRetryPolicy.IsRetriableStatus((int)response.StatusCode)
+                        && retry < RequestRetryPolicy.MaxRetries)
+                    {
+                        string cause = "HTTP " + (int)response.StatusCode + " " + response.ReasonPhrase;
+                        response.Dispose();
+                        await RetryThenWaitAsync(retry, cause, onToken, cancellationToken).ConfigureAwait(false);
+                        continue;
+                    }
+                    break;
                 }
-                finally
-                {
-                    RemoveHarnessNoteMessage();
-                }
-
-                var request = new HttpRequestMessage(HttpMethod.Post, url)
-                {
-                    Content = new StringContent(requestJson, Encoding.UTF8, "application/json")
-                };
-                // Stamped inside the loop, so the overflow-recovery retry carries it too.
-                ApplyJobIdHeader(request);
-
-                System.Diagnostics.Debug.WriteLine($"[DevMind TRACE] About to POST to {url} — requestJson length={requestJson.Length}");
-
-                HttpResponseMessage response = await _httpClient.SendAsync(
-                    request,
-                    HttpCompletionOption.ResponseHeadersRead,
-                    cancellationToken).ConfigureAwait(false);
 
                 if (response.IsSuccessStatusCode)
                     return response;
@@ -2279,6 +2380,88 @@ namespace DevMind
 
                 onToken($"\n[CONTEXT] Reclaimed ~{reclaimedOnRetry:N0} tokens; retrying.\n");
             }
+        }
+
+        /// <summary>
+        /// H-87: reports one pre-output retry (headless: transcript + journal via
+        /// <see cref="RetryNotice"/>; other callers: an <c>onToken</c> line) and
+        /// waits <see cref="RequestRetryPolicy.DelayFor(int)"/> for the retry,
+        /// on the send's token so a cancel or override steer ends the wait at once.
+        /// </summary>
+        private async Task RetryThenWaitAsync(int retry, string cause, Action<string> onToken,
+            CancellationToken cancellationToken)
+        {
+            TimeSpan delay = RequestRetryPolicy.DelayFor(retry);
+            string detail = "request retry " + (retry + 1) + " of " + RequestRetryPolicy.MaxRetries
+                + " after " + delay.TotalSeconds.ToString("0.#", System.Globalization.CultureInfo.InvariantCulture) + "s"
+                + " (" + cause + ")";
+            if (RetryNotice != null)
+                RetryNotice(detail);
+            else
+                onToken("\n[LLM] " + detail + ".\n");
+            await RetryWaitAsync(delay, cancellationToken).ConfigureAwait(false);
+        }
+
+        /// <summary>
+        /// True when an SSE data chunk carries a non-null, non-empty
+        /// <c>choices[0].finish_reason</c> — the terminal marker that makes a
+        /// stream ending without <c>[DONE]</c> a complete reply, not a lost one.
+        /// </summary>
+        private static bool HasFinishReason(string data)
+        {
+            try
+            {
+                var choice = JObject.Parse(data)?["choices"]?[0];
+                string reason = choice?["finish_reason"]?.ToString();
+                return !string.IsNullOrEmpty(reason);
+            }
+            catch { return false; }
+        }
+
+        /// <summary>
+        /// True when an SSE data chunk carries a non-null top-level <c>error</c> —
+        /// Basalt's shape for every failure after the headers, sent as
+        /// <c>data: {"error":{"message":"…"}}</c> (or a plain string) then
+        /// <c>[DONE]</c>. Returns the server's message. A chunk with no
+        /// <c>error</c>, or an explicit <c>"error":null</c>, is not one.
+        /// </summary>
+        private static bool TryGetServerError(string data, out string message)
+        {
+            message = null;
+            try
+            {
+                var root = JObject.Parse(data);
+                var error = root["error"];
+                if (error == null || error.Type == JTokenType.Null) return false;
+                string text = error.Type == JTokenType.String
+                    ? (string)error
+                    : error["message"]?.ToString();
+                // No readable message: show the whole error object rather than miss the failure.
+                if (string.IsNullOrWhiteSpace(text) && error.HasValues)
+                    text = error.ToString(Formatting.None);
+                if (string.IsNullOrWhiteSpace(text)) return false;
+                message = text;
+                return true;
+            }
+            catch { return false; }
+        }
+
+        /// <summary>
+        /// <c>Type: Message</c> of the outermost exception, plus
+        /// <c> &lt;- Type: Message</c> for the innermost when it is a different
+        /// exception — the socket failure under an HttpRequestException is
+        /// the cause an operator reads. When the innermost says exactly what
+        /// the outermost already said, it is printed once, not twice.
+        /// </summary>
+        internal static string InnermostDescription(Exception ex)
+        {
+            Exception root = ex;
+            while (root.InnerException != null) root = root.InnerException;
+            if (ReferenceEquals(root, ex)
+                || string.Equals(root.Message, ex.Message, StringComparison.Ordinal))
+                return ex.GetType().Name + ": " + ex.Message;
+            return ex.GetType().Name + ": " + ex.Message
+                + " <- " + root.GetType().Name + ": " + root.Message;
         }
 
         /// <summary>

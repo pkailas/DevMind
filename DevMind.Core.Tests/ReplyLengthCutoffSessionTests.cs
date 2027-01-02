@@ -303,41 +303,6 @@ namespace DevMind.Core.Tests
                 Transcript());
         }
 
-        // The override lands during EnsureConnectionHealthAsync, before the chat
-        // POST. The send's health probe rethrows the reply token's cancellation, and
-        // only because the send is awaited inside the try does the job go on: the
-        // steer folds into the next request exactly once.
-        [Fact]
-        public async Task OverrideDuringTheHealthProbe_JobGoesOn_SteerInNextRequestOnce()
-        {
-            using var server = new FakeSseServer();
-            using var session = NewSession(server);
-            int steered = 0;
-            server.BeforeGetResponse = () =>
-            {
-                // One-shot: the follow-up request probes again, and a second steer
-                // would cancel it too.
-                if (Interlocked.Exchange(ref steered, 1) == 0)
-                    session.EnqueueSteer("probe-time redirect", SteerMode.Override);
-                return Task.CompletedTask;
-            };
-            server.SseQueue.Add(Done);
-
-            var result = await session.RunTurnAsync("Probe-time work.", transcriptPath: TranscriptPath);
-
-            Assert.Null(result.Error);
-            Assert.False(result.Cancelled);
-            Assert.Equal(0, result.ReplyLengthCutoffs);
-            // The cut iteration counts, then the folded request: two iterations.
-            Assert.Equal(2, result.Iterations);
-            Assert.Contains("[STEER] override cancelled the in-flight model reply.", Transcript(), StringComparison.Ordinal);
-            var requests = Requests(server);
-            Assert.Single(requests);
-            var users = UserMessages(requests[0]);
-            Assert.Equal(1, CountOccurrences(users[^1], "probe-time redirect"));
-            Assert.Contains("[CALLER STEER — override]", users[^1], StringComparison.Ordinal);
-        }
-
         // An override after some chunks credits the chunks that arrived; an
         // override before the headers of the SECOND request credits 0 for it — the
         // previous reply's count must not be added again.

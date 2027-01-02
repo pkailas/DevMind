@@ -729,7 +729,14 @@ namespace DevMind.McpServer
              "generated more than devmind.json maxReplyTokens tokens (default 30000; 0 or less = " +
              "no limit) — reasoning, content and tool-call arguments all count. A cut reply is " +
              "thrown away entirely; three in a row stop the turn as stopped_incomplete with " +
-             "incomplete reason runaway_reply.")]
+             "incomplete reason runaway_reply. " +
+             "request_retries counts this turn's pre-output retries: a model request that " +
+             "failed before any output arrived (no response at all, or a 502/503/504) was " +
+             "sent again after a short wait, at most twice. replies_lost counts this turn's " +
+             "replies cut off mid-stream - the connection died, the server sent an error, or the stream ended with " +
+             "neither [DONE] nor a finish_reason; such a partial reply is thrown away " +
+             "entirely and the turn continues with a harness note, unless three in a row " +
+             "end the turn with the error.")]
         public Task<string> TaskResult(
             [Description("The job_id returned by devmind_task_start.")] string job_id,
             CancellationToken cancellationToken = default)
@@ -786,6 +793,9 @@ namespace DevMind.McpServer
                 reasoning_carry_escalations = r?.ReasoningCarryEscalations ?? 0,
                 // H-85: replies cut off by the maxReplyTokens length limit.
                 reply_length_cutoffs = r?.ReplyLengthCutoffs ?? 0,
+                // H-87: pre-output retries used, replies lost mid-stream.
+                request_retries = r?.RequestRetries ?? 0,
+                replies_lost = r?.RepliesLost ?? 0,
                 error = job.Error,
                 transcript_path = r?.TranscriptPath,
                 parent_job_id = job.ParentJobId,
