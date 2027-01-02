@@ -65,11 +65,14 @@ namespace DevMind
 
         /// <summary>
         /// Count the non-whitespace characters of <paramref name="text"/> — the measure the
-        /// collapse rule compares against <see cref="MinProseChars"/>.
+        /// collapse rule compares against <see cref="MinProseChars"/>. A status line DevMind
+        /// draws itself ([CONTEXT] Staleness compaction: ...) is not the model's prose and
+        /// counts 0; it used to hide the whole answer behind the one dim line.
         /// </summary>
         public static int CountVisibleProse(string text)
         {
             if (string.IsNullOrEmpty(text)) return 0;
+            if (TranscriptNoise.IsInternalStatusLine(text)) return 0;
 
             int count = 0;
             for (int i = 0; i < text.Length; i++)

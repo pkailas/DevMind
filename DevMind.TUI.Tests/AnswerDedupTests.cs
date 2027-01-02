@@ -25,6 +25,17 @@ namespace DevMind.TUI.Tests
 
         // ── The four cases the brief named ───────────────────────────────────────
 
+        // Seen live: a compaction line was the only text above task_done, and the answer was folded.
+        [Fact]
+        public void HarnessStatusLine_IsNotProse_SoTheSummaryIsShown()
+        {
+            int count = AnswerDedup.CountVisibleProse(
+                "[CONTEXT] Staleness compaction: 2 message(s) older than 8 turn(s) dropped (tool messages: >5)\n");
+
+            Assert.Equal(0, count);
+            Assert.False(AnswerDedup.ShouldCollapse(count, "The real answer.", AnswerKind.TaskDone));
+        }
+
         // Prose at/above the threshold + a task_done summary → collapse.
         [Fact]
         public void RealProse_AndTaskDone_Collapses()
