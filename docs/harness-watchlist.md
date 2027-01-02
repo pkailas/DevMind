@@ -1976,7 +1976,7 @@ Status values: **open**, **parked** (acknowledged, not scheduled), **fixed** (co
   is thrown away completely — nothing stored, no tool call runs — and the job carries on with a harness note; three in a
   row end the turn. Retries used up fail as before, with the innermost error message in `result.Error`. Results carry
   `request_retries` and `replies_lost` next to `reply_length_cutoffs`.
-- **Status:** fixed 2027-01-02 (not yet deployed).
+- **Status:** fixed (6a8cdaa), deployed 2027-01-02 as 1.0.671.
 
 ### H-88 - Push-model server that never publishes is reported as a clean file
 - **First seen:** 2027-01-01 - pinned by `SilentPushServer_TimeoutIsPinnedAsNoIssuesReported_KnownWeaknessH88` (LanguageServerHostStartTests, `publishDiagnostics: false` fake).
